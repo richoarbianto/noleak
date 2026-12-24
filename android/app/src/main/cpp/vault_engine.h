@@ -115,7 +115,7 @@ static inline int vault_kdf_params_valid(uint32_t memory, uint32_t iterations,
 #define VAULT_ERR_NOT_FOUND -7
 #define VAULT_ERR_ALREADY_EXISTS -8
 #define VAULT_ERR_NOT_OPEN -9
-#define VAULT_ERR_PASSPHRASE_TOO_SHORT -10
+#define VAULT_ERR_WEAK_PASSPHRASE -10
 #define VAULT_ERR_RETIREMENT_PENDING -11
 #define VAULT_ERR_STATE_MISMATCH -12
 #define VAULT_ERR_NO_SPACE -13
@@ -359,6 +359,9 @@ int vault_secure_wipe_file(const char *path);
  * @param pass_len Length of passphrase
  * @return VAULT_OK on success
  */
+// 0 invalid format, 1 predictable, 2 accepted, 3 stronger estimate.
+int vault_new_passphrase_rating(const uint8_t *pass, size_t len);
+int vault_valid_new_passphrase(const uint8_t *pass, size_t len);
 int vault_create(const char *path, const uint8_t *passphrase, size_t pass_len);
 
 /**

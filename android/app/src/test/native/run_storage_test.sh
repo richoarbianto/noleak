@@ -14,6 +14,7 @@ for name in kdf_profile metadata_limits streaming_bounds; do
   "./$name"
 done
 "$cc" -DNDEBUG -Wall -Wextra -Werror -I. -I"$src" \
+  -I"$src/third_party/zxcvbn" "$src/third_party/zxcvbn/zxcvbn.c" \
   "$tests/storage_test.c" "$src/vault_crypto.c" "$src/vault_index.c" "$src/vault_engine.c" \
-  $(pkg-config --cflags --libs libsodium) -o storage_test
+  $(pkg-config --cflags --libs libsodium) -lm -o storage_test
 ./storage_test

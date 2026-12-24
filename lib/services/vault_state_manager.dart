@@ -134,7 +134,6 @@ class VaultStateManager extends ChangeNotifier {
       if (!biometricSuccess) {
         throw Exception('Biometric authentication required');
       }
-      await VaultChannel.recordAuthSuccess();
 
       // Load entries
       await _loadEntries();

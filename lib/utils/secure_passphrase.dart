@@ -102,24 +102,28 @@ class SecurePassphrase {
     }
   }
 
-  static bool controllerHasNumber(TextEditingController controller) =>
-      _containsByte(controller, (byte) => byte >= 0x30 && byte <= 0x39);
+  // Controllers supply UTF-8 bytes. Count code points without making a String.
+  static int characterCount(Uint8List bytes) =>
+      bytes.where((b) => (b & 0xc0) != 0x80).length;
 
-  static bool controllerHasSymbol(TextEditingController controller) =>
-      _containsByte(
-        controller,
-        (byte) => !((byte >= 0x30 && byte <= 0x39) ||
-            (byte >= 0x41 && byte <= 0x5a) ||
-            (byte >= 0x61 && byte <= 0x7a)),
-      );
+  static bool isSymbol(int b) =>
+      (b >= 0x21 && b <= 0x2f) ||
+      (b >= 0x3a && b <= 0x40) ||
+      (b >= 0x5b && b <= 0x60) ||
+      (b >= 0x7b && b <= 0x7e);
 
-  static bool _containsByte(
-    TextEditingController controller,
-    bool Function(int) predicate,
-  ) {
+  static bool validNewPassphrase(Uint8List bytes) =>
+      bytes.length <= maxBytes &&
+      characterCount(bytes) >= 12 &&
+      !bytes.any((b) => b < 0x20 || b == 0x7f) &&
+      bytes.any((b) => b >= 0x30 && b <= 0x39) &&
+      bytes.any(isSymbol);
+
+  static bool validNewController(TextEditingController controller) {
+    if (!controllerWithinLimit(controller)) return false;
     final bytes = fromController(controller);
     try {
-      return bytes.any(predicate);
+      return validNewPassphrase(bytes);
     } finally {
       zeroize(bytes);
     }

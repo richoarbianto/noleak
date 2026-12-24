@@ -441,7 +441,6 @@ class _UnlockVaultScreenMultiState extends State<UnlockVaultScreenMulti> {
       if (!biometricSuccess) {
         throw Exception('Biometric authentication required');
       }
-      await VaultChannel.recordAuthSuccess(vaultId: widget.vaultId);
 
       SecureLogger.d('UnlockVault', 'Calling unlockVaultById...');
       await widget.stateManager.unlockVaultById(widget.vaultId);

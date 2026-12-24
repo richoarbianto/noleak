@@ -52,8 +52,8 @@ static ssize_t test_pwrite(int fd, const void *p, size_t n, off_t pos) {
 
 static const char *active = "active.dat";
 static const char *backup = "backup.dat";
-static const uint8_t original[] = "first test passphrase";
-static const uint8_t changed[] = "second test passphrase";
+static const uint8_t original[] = "first test passphrase#1";
+static const uint8_t changed[] = "second test passphrase#2";
 #define PASS(x) x, sizeof(x) - 1
 
 int vault_checkpoint(const char *path, const uint8_t *digest, int op) {
@@ -115,11 +115,23 @@ int main(void) {
   OK(vault_init());
   vault_set_kdf_profile_by_ram(1024, 512, 1, 1);
   uint8_t hash[32], buf[32], id[16], removed[16], video[16];
+  static const uint8_t weak[] = "letters alone";
+  static const uint8_t short_utf8[] = "🔐🔐🔐1!";
+  static const uint8_t predictable[] = "NoLeak123456!";
+  static const uint8_t strong[] = "oR4!dGzBqW9x";
+  CHECK(!vault_valid_new_passphrase(PASS(short_utf8)));
+  CHECK(vault_new_passphrase_rating(PASS(predictable)) == 1);
+  CHECK(vault_create(active, PASS(predictable)) == VAULT_ERR_WEAK_PASSPHRASE);
+  CHECK(vault_valid_new_passphrase(PASS(strong)));
+  CHECK(vault_create(active, PASS(weak)) == VAULT_ERR_WEAK_PASSPHRASE);
+  CHECK(access(active, F_OK) != 0);
   OK(vault_create(active, PASS(original)));
   size_t initial = fingerprint(active, hash);
   CHECK(vault_open(active, PASS(changed)) == VAULT_ERR_AUTH_FAIL);
   unchanged(hash);
   OK(vault_open(active, PASS(original)));
+  CHECK(vault_change_password(PASS(original), PASS(weak)) ==
+        VAULT_ERR_WEAK_PASSPHRASE);
   unchanged(hash);
   OK(vault_import_file((const uint8_t *)"abc", 3, 1, "active.txt", "text/plain",
                        id));

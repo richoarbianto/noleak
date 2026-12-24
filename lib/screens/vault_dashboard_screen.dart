@@ -217,10 +217,9 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content:
-                Text(success
-                    ? 'Backup added separately. Unlock with its original password to verify it.'
-                    : 'Import failed'),
+            content: Text(success
+                ? 'Backup added separately. Unlock with its original password to verify it.'
+                : 'Import failed'),
             backgroundColor: success
                 ? CyberpunkTheme.neonGreen.withOpacity(0.9)
                 : CyberpunkTheme.error,
@@ -459,9 +458,8 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
   }
 
   Future<void> _exportVault(VaultInfo vault) async {
-    final password =
-        await _askPassword('Export Vault',
-            'Enter your password, confirm with biometrics, then choose a local folder.');
+    final password = await _askPassword('Export Vault',
+        'Enter your password, confirm with biometrics, then choose a local folder.');
     if (password == null) return;
 
     try {
@@ -1178,6 +1176,9 @@ class _CreateVaultDialog extends StatefulWidget {
 }
 
 class _CreateVaultDialogState extends State<_CreateVaultDialog> {
+  late final _check = NewPassphraseCheck(_passwordController, () {
+    if (mounted) setState(() {});
+  });
   final _titleController = TextEditingController();
   final _passwordController = TextEditingController();
   final _confirmController = TextEditingController();
@@ -1186,21 +1187,16 @@ class _CreateVaultDialogState extends State<_CreateVaultDialog> {
 
   bool get _isValid {
     return _titleController.text.isNotEmpty &&
-        _meetsPassphraseRules() &&
+        _check.accepted &&
         SecurePassphrase.controllersMatch(
           _passwordController,
           _confirmController,
         );
   }
 
-  bool _meetsPassphraseRules() =>
-      SecurePassphrase.controllerWithinLimit(_passwordController) &&
-      SecurePassphrase.controllerLength(_passwordController) >= 12 &&
-      SecurePassphrase.controllerHasNumber(_passwordController) &&
-      SecurePassphrase.controllerHasSymbol(_passwordController);
-
   @override
   void dispose() {
+    _check.dispose();
     _titleController.dispose();
     SecurePassphrase.disposeController(_passwordController);
     SecurePassphrase.disposeController(_confirmController);
@@ -1273,10 +1269,10 @@ class _CreateVaultDialogState extends State<_CreateVaultDialog> {
               CyberTextField(
                 controller: _passwordController,
                 labelText: 'Password',
-                hintText: 'Min 12 chars + 1 number + 1 symbol',
+                hintText: 'Min 12 chars + 1 digit + 1 symbol (!, #, …)',
                 obscureText: _obscurePassword,
                 secureInput: true,
-                onChanged: (_) => setState(() {}),
+                onChanged: _check.changed,
                 suffixIcon: IconButton(
                   icon: Icon(
                     _obscurePassword ? Icons.visibility : Icons.visibility_off,
@@ -1287,24 +1283,7 @@ class _CreateVaultDialogState extends State<_CreateVaultDialog> {
                 ),
               ),
 
-              // Password strength meter
-              if (!AppSettings.instance.secureKeyboardEnabled)
-                PasswordStrengthMeter(
-                  password: _passwordController.text,
-                  minLength: 12,
-                ),
-              if (!SecurePassphrase.controllerIsEmpty(_passwordController) &&
-                  !_meetsPassphraseRules())
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Text(
-                    'Must include at least 1 number and 1 symbol',
-                    style: TextStyle(
-                      color: CyberpunkTheme.error.withOpacity(0.9),
-                      fontSize: 12,
-                    ),
-                  ),
-                ),
+              PasswordStrengthMeter(check: _check),
               const SizedBox(height: 20),
 
               // Confirm password

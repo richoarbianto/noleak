@@ -11,6 +11,25 @@ import 'package:noleak/widgets/secure_keyboard.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test(
+      'creation and password changes count characters and require digit and symbol',
+      () {
+    final controller = TextEditingController();
+    for (final entry in {
+      'abcdefghij1!': true,
+      '🔐abcdefghi1#': true,
+      '🔐🔐🔐1!': false,
+      'missingdigit!': false,
+      'missingsymbol1': false,
+      'abcdefghij 1': false,
+      "${'a' * 1023}1!": false,
+    }.entries) {
+      controller.text = entry.key;
+      expect(SecurePassphrase.validNewController(controller), entry.value);
+    }
+    SecurePassphrase.disposeController(controller);
+  });
+
   test('passphrases use canonical UTF-8 bytes on MethodChannel', () async {
     const channel = MethodChannel('com.noleak.vault');
     MethodCall? received;

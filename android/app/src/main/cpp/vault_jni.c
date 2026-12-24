@@ -222,6 +222,21 @@ Java_com_noleak_noleak_vault_VaultEngine_nativeInspectKdfInfo(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_noleak_noleak_vault_VaultEngine_newPassphraseRating(
+    JNIEnv* env, jclass clazz, jbyteArray passphrase) {
+    UNUSED(clazz);
+    if (!passphrase || (*env)->GetArrayLength(env, passphrase) > 1024)
+        return 0;
+    size_t len;
+    uint8_t* pass = jbytearray_to_uint8(env, passphrase, &len);
+    if (!pass) return 0;
+    int rating = vault_new_passphrase_rating(pass, len);
+    vault_zeroize(pass, len);
+    free(pass);
+    return rating;
+}
+
+JNIEXPORT jint JNICALL
 Java_com_noleak_noleak_vault_VaultEngine_nativeCreate(
     JNIEnv* env, jclass clazz,
     jstring path,

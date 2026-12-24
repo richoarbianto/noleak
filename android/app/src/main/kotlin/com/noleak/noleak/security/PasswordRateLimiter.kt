@@ -3,6 +3,7 @@ package com.noleak.noleak.security
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.SystemClock
+import kotlinx.coroutines.sync.Mutex
 
 /**
  * PasswordRateLimiter - Prevents brute-force password attempts
@@ -42,6 +43,39 @@ class PasswordRateLimiter private constructor(context: Context) {
     }
     
     private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    // The native engine has a single active session. Keep the gate across
+    // coroutine suspensions, including persistence of a failed attempt.
+    private val gate = Mutex()
+
+    suspend fun tryAttempt(block: suspend () -> Unit): Boolean {
+        if (!gate.tryLock()) return false
+        try {
+            block()
+            return true
+        } finally {
+            gate.unlock()
+        }
+    }
+
+    // Older builds used registry IDs and a separate default bucket. Preserve
+    // outstanding penalties when moving to the private file's stable basename.
+    @Synchronized
+    fun carryOver(filename: String, registryId: String?): Boolean {
+        val sources = listOfNotNull(registryId, "default".takeIf { filename == "vault.dat" })
+            .distinct().filter { it != filename && prefs.contains(key(it, KEY_FAILED_ATTEMPTS)) }
+        if (sources.isEmpty()) return true
+        val edit = prefs.edit()
+        val ids = sources + filename
+        edit.putInt(key(filename, KEY_FAILED_ATTEMPTS), ids.maxOf { getFailedAttempts(it) })
+        for (suffix in listOf(KEY_LAST_ATTEMPT_WALL, KEY_LAST_ATTEMPT_ELAPSED,
+                KEY_LOCKED_UNTIL_WALL, KEY_LOCKED_UNTIL_ELAPSED)) {
+            edit.putLong(key(filename, suffix), ids.maxOf { prefs.getLong(key(it, suffix), 0L) })
+            for (id in sources) edit.remove(key(id, suffix))
+        }
+        for (id in sources) edit.remove(key(id, KEY_FAILED_ATTEMPTS))
+        return edit.commit()
+    }
 
     private fun key(vaultId: String?, suffix: String): String {
         val id = vaultId?.takeIf { it.isNotBlank() } ?: "default"

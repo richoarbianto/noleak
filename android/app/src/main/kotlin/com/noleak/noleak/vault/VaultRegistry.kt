@@ -50,11 +50,24 @@ class VaultRegistry private constructor(private val context: Context) {
             return dir
         }
 
+    fun legacyPath(): String = File(vaultDir, "vault.dat").absolutePath
+
     fun createImportTempFile(): File = File(vaultDir, ".import_${UUID.randomUUID()}.tmp")
+
+    private fun localVaultFile(name: String): File? {
+        if (!name.endsWith(".dat", ignoreCase = true) || '/' in name || '\\' in name ||
+            '\u0000' in name) return null
+        val file = File(vaultDir, name)
+        if (!file.isFile) return null
+        return runCatching {
+            // Refuse symlinks, including links to another registered vault.
+            file.takeIf { it.canonicalFile == File(vaultDir.canonicalFile, name) }
+        }.getOrNull()
+    }
 
     private fun listVaultsFromDisk(): List<VaultMetadata> {
         val files = vaultDir.listFiles { file ->
-            file.isFile && file.name.endsWith(".dat", ignoreCase = true)
+            localVaultFile(file.name) != null
         } ?: return emptyList()
 
         return files.map { file ->
@@ -118,8 +131,8 @@ class VaultRegistry private constructor(private val context: Context) {
         }
         
         // Check for legacy single vault
-        val legacyVault = File(vaultDir, "vault.dat")
-        if (legacyVault.exists()) {
+        val legacyVault = localVaultFile("vault.dat")
+        if (legacyVault != null) {
             val vaultId = UUID.randomUUID().toString()
             val metadata = VaultMetadata(
                 id = vaultId,
@@ -145,9 +158,8 @@ class VaultRegistry private constructor(private val context: Context) {
         for (i in 0 until array.length()) {
             val obj = array.getJSONObject(i)
             val filename = obj.getString("filename")
-            val vaultFile = File(vaultDir, filename)
-            
-            if (vaultFile.exists()) {
+            val vaultFile = localVaultFile(filename)
+            if (vaultFile != null) {
                 vaults.add(VaultMetadata(
                     id = obj.getString("id"),
                     filename = filename,
@@ -259,34 +271,19 @@ class VaultRegistry private constructor(private val context: Context) {
      * Get vault path by ID
      */
     fun getVaultPath(vaultId: String): String? {
-        val vault = listVaults().find { it.id == vaultId }
-        if (vault != null) {
-            return File(vaultDir, vault.filename).absolutePath
-        }
-        val byFilename = File(vaultDir, vaultId)
-        return if (byFilename.exists()) byFilename.absolutePath else null
+        // Disk fallback IDs must also match an entry returned by listVaults().
+        val vault = listVaults().singleOrNull { it.id == vaultId } ?: return null
+        return localVaultFile(vault.filename)?.absolutePath
     }
-    
+
     /**
      * Delete vault from registry and disk
      */
     @Synchronized
     fun deleteVault(vaultId: String): Boolean {
         val vaults = listVaults().toMutableList()
-        val vault = vaults.find { it.id == vaultId }
-            ?: run {
-                val byFilename = File(vaultDir, vaultId)
-                if (!byFilename.exists()) return false
-                VaultMetadata(
-                    id = vaultId,
-                    filename = byFilename.name,
-                    createdAt = byFilename.lastModified(),
-                    sizeBytes = byFilename.length()
-                )
-            }
-
-        // Delete vault file
-        val vaultFile = File(vaultDir, vault.filename)
+        val vault = vaults.singleOrNull { it.id == vaultId } ?: return false
+        val vaultFile = localVaultFile(vault.filename) ?: return false
         if (vaultFile.exists()) {
             try {
                 val buffer = ByteArray(64 * 1024)

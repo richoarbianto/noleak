@@ -876,11 +876,12 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
       return;
     }
 
-    if (newPassword.length < 12) {
+    if (!SecurePassphrase.validNewPassphrase(newPassword)) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-              content: Text('New password must be at least 12 characters'),
+              content:
+                  Text('Use 12+ characters, a digit and a symbol like ! or #'),
               backgroundColor: CyberpunkTheme.error),
         );
       }
@@ -2193,6 +2194,9 @@ class _ChangePasswordDialog extends StatefulWidget {
 }
 
 class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
+  late final _check = NewPassphraseCheck(_newPasswordController, () {
+    if (mounted) setState(() {});
+  });
   late final TextEditingController _currentPasswordController;
   late final TextEditingController _newPasswordController;
   late final TextEditingController _confirmPasswordController;
@@ -2210,6 +2214,7 @@ class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
 
   @override
   void dispose() {
+    _check.dispose();
     SecurePassphrase.disposeController(_currentPasswordController);
     SecurePassphrase.disposeController(_newPasswordController);
     SecurePassphrase.disposeController(_confirmPasswordController);
@@ -2295,10 +2300,11 @@ class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
               // New password
               CyberTextField(
                 controller: _newPasswordController,
-                labelText: 'New Password (min 12 chars)',
+                labelText: 'New Password',
+                hintText: 'Min 12 chars + 1 digit + 1 symbol (!, #, …)',
                 obscureText: _obscureNew,
                 secureInput: true,
-                onChanged: (_) => setState(() {}),
+                onChanged: _check.changed,
                 suffixIcon: IconButton(
                   icon: Icon(
                     _obscureNew ? Icons.visibility : Icons.visibility_off,
@@ -2308,12 +2314,7 @@ class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
                 ),
               ),
 
-              // Password strength meter
-              if (!AppSettings.instance.secureKeyboardEnabled)
-                PasswordStrengthMeter(
-                  password: _newPasswordController.text,
-                  minLength: 12,
-                ),
+              PasswordStrengthMeter(check: _check),
               const SizedBox(height: 16),
 
               // Confirm password
@@ -2351,37 +2352,39 @@ class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
                     child: CyberButton(
                       text: 'CHANGE',
                       icon: Icons.key,
-                      onPressed: () {
-                        if (!SecurePassphrase.controllerWithinLimit(
-                                _currentPasswordController) ||
-                            !SecurePassphrase.controllerWithinLimit(
-                                _newPasswordController) ||
-                            !SecurePassphrase.controllerWithinLimit(
-                                _confirmPasswordController)) return;
-                        final current = SecurePassphrase.fromController(
-                          _currentPasswordController,
-                        );
-                        final password = SecurePassphrase.fromController(
-                          _newPasswordController,
-                        );
-                        final confirm = SecurePassphrase.fromController(
-                          _confirmPasswordController,
-                        );
-                        SecurePassphrase.clearController(
-                          _currentPasswordController,
-                        );
-                        SecurePassphrase.clearController(
-                          _newPasswordController,
-                        );
-                        SecurePassphrase.clearController(
-                          _confirmPasswordController,
-                        );
-                        Navigator.pop<Map<String, Uint8List>>(context, {
-                          'current': current,
-                          'new': password,
-                          'confirm': confirm,
-                        });
-                      },
+                      onPressed: !_check.accepted
+                          ? null
+                          : () {
+                              if (!SecurePassphrase.controllerWithinLimit(
+                                      _currentPasswordController) ||
+                                  !SecurePassphrase.controllerWithinLimit(
+                                      _newPasswordController) ||
+                                  !SecurePassphrase.controllerWithinLimit(
+                                      _confirmPasswordController)) return;
+                              final current = SecurePassphrase.fromController(
+                                _currentPasswordController,
+                              );
+                              final password = SecurePassphrase.fromController(
+                                _newPasswordController,
+                              );
+                              final confirm = SecurePassphrase.fromController(
+                                _confirmPasswordController,
+                              );
+                              SecurePassphrase.clearController(
+                                _currentPasswordController,
+                              );
+                              SecurePassphrase.clearController(
+                                _newPasswordController,
+                              );
+                              SecurePassphrase.clearController(
+                                _confirmPasswordController,
+                              );
+                              Navigator.pop<Map<String, Uint8List>>(context, {
+                                'current': current,
+                                'new': password,
+                                'confirm': confirm,
+                              });
+                            },
                     ),
                   ),
                 ],

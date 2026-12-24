@@ -22,6 +22,7 @@ set_target_properties(sodium PROPERTIES
 
 # Vault engine source files
 add_library(vault_engine SHARED
+    third_party/zxcvbn/zxcvbn.c
     vault_engine.c
     vault_crypto.c
     vault_container.c
@@ -30,6 +31,8 @@ add_library(vault_engine SHARED
     vault_jni.c
     vault_streaming_jni.c
 )
+
+target_include_directories(vault_engine PRIVATE third_party/zxcvbn)
 
 # Support 4 KB and 16 KB Android page sizes with NDK r25.
 target_link_options(vault_engine PRIVATE
@@ -42,6 +45,7 @@ target_link_libraries(vault_engine
     -Wl,--whole-archive
     sodium
     -Wl,--no-whole-archive
+    m
     log
     android
 )

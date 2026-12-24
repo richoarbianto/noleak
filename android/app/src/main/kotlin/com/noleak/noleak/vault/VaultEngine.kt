@@ -24,7 +24,7 @@ class VaultEngine private constructor(private val context: Context) {
         const val VAULT_ERR_NOT_FOUND = -7
         const val VAULT_ERR_ALREADY_EXISTS = -8
         const val VAULT_ERR_NOT_OPEN = -9
-        const val VAULT_ERR_PASSPHRASE_TOO_SHORT = -10
+        const val VAULT_ERR_WEAK_PASSPHRASE = -10
         const val VAULT_ERR_RETIREMENT_PENDING = -11
         const val VAULT_ERR_STATE_MISMATCH = -12
         const val VAULT_ERR_NO_SPACE = -13
@@ -34,8 +34,8 @@ class VaultEngine private constructor(private val context: Context) {
         const val FILE_TYPE_IMG = 2
         const val FILE_TYPE_VIDEO = 3
         
-        // Minimum passphrase length
-        const val MIN_PASSPHRASE_LENGTH = 12
+        // Use the same validator at the channel boundary and in create/change.
+        @JvmStatic external fun newPassphraseRating(passphrase: ByteArray): Int
         
         // SECURITY: Secure random for zeroization
         private val secureRandom = java.security.SecureRandom()
@@ -543,30 +543,14 @@ class VaultEngine private constructor(private val context: Context) {
     @Synchronized
     fun verifyPassword(password: ByteArray): Result<Boolean> {
 
-        val wasOpen = nativeIsOpen()
-        val pathToVerify = currentVaultPath ?: getVaultPath()
+        if (!nativeIsOpen() || currentVaultPath == null)
+            return Result.failure(VaultException.fromCode(VAULT_ERR_NOT_OPEN))
         val passBytes = password.copyOf()
-        
-        SecureLog.d("VaultEngine", "verifyPassword: wasOpen=$wasOpen")
-        
         return try {
-            if (wasOpen) {
-                val result = nativeVerifyPassword(passBytes)
-                if (result == VAULT_OK) {
-                    Result.success(true)
-                } else {
-                    if (result == VAULT_ERR_AUTH_FAIL) Result.success(false)
-                    else Result.failure(VaultException.fromCode(result))
-                }
-            } else {
-                val result = nativeOpen(pathToVerify, passBytes)
-                if (result == VAULT_OK) {
-                    nativeClose()
-                    Result.success(true)
-                } else {
-                    if (result == VAULT_ERR_AUTH_FAIL) Result.success(false)
-                    else Result.failure(VaultException.fromCode(result))
-                }
+            when (val code = nativeVerifyPassword(passBytes)) {
+                VAULT_OK -> Result.success(true)
+                VAULT_ERR_AUTH_FAIL -> Result.success(false)
+                else -> Result.failure(VaultException.fromCode(code))
             }
         } finally {
             secureZeroize(passBytes)
@@ -770,7 +754,7 @@ class VaultException(message: String, val errorCode: Int) : Exception(message) {
                 VaultEngine.VAULT_ERR_NOT_FOUND -> "Not found"
                 VaultEngine.VAULT_ERR_ALREADY_EXISTS -> "Already exists"
                 VaultEngine.VAULT_ERR_NOT_OPEN -> "Vault not open"
-                VaultEngine.VAULT_ERR_PASSPHRASE_TOO_SHORT -> "Passphrase too short"
+                VaultEngine.VAULT_ERR_WEAK_PASSPHRASE -> "Choose a longer or less predictable passphrase"
                 VaultEngine.VAULT_ERR_RETIREMENT_PENDING -> "Saved. Close and reopen the vault to finish cleanup."
                 VaultEngine.VAULT_ERR_STATE_MISMATCH -> "Vault state could not be verified. Reopen it or import a trusted backup as a separate vault."
                 VaultEngine.VAULT_ERR_NO_SPACE -> "Not enough free space for a verified vault update."

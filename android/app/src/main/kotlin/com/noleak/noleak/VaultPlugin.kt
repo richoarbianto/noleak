@@ -107,7 +107,6 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         private const val IMPORT_VAULT_WITH_TITLE_REQUEST = 1006
         private const val IMPORT_VAULT_FILE_REQUEST = 1007
         private const val PICK_VAULT_FILE_REQUEST = 1008
-        private const val MIN_PASSPHRASE_BYTES = 12
         private const val MAX_PASSPHRASE_BYTES = 1024
         private const val VAULT_IMPORT_RESERVE_BYTES = 256L * 1024 * 1024
         private const val VAULT_PROVIDER_IDLE_TIMEOUT_MS = 30_000
@@ -149,7 +148,8 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     private var importProgressSink: EventChannel.EventSink? = null
     private var transferProgressChannel: EventChannel? = null
     private var transferProgressSink: EventChannel.EventSink? = null
-    private var currentVaultId: String? = null
+    private class PendingUnlock(val path: String)
+    private var pendingUnlock: PendingUnlock? = null
     private val importIdRandom = SecureRandom()
     private val videoTextures = ConcurrentHashMap<Int, TextureRegistry.SurfaceTextureEntry>()
     private val videoSurfaces = ConcurrentHashMap<Int, Surface>()
@@ -172,23 +172,65 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         call: MethodCall,
         key: String,
         result: MethodChannel.Result,
-        minimumBytes: Int = 1
+        newCredential: Boolean = false
     ): ByteArray? {
         val password = call.argument<ByteArray>(key)
-        if (password == null || password.size < minimumBytes || password.size > MAX_PASSPHRASE_BYTES) {
+        if (password == null || password.isEmpty() || password.size > MAX_PASSPHRASE_BYTES) {
             VaultEngine.secureZeroize(password)
             result.error(
                 "INVALID_ARGUMENT",
-                "$key must be $minimumBytes-$MAX_PASSPHRASE_BYTES UTF-8 bytes",
+                "$key must be 1-$MAX_PASSPHRASE_BYTES UTF-8 bytes",
                 null
             )
             return null
+        }
+        if (newCredential) {
+            val rating = VaultEngine.newPassphraseRating(password)
+            if (rating < 2) {
+                VaultEngine.secureZeroize(password)
+                val message = if (rating == 1) "Too predictable. Use several unrelated words."
+                    else "Use 12+ characters with a digit and a symbol like ! or #."
+                result.error("INVALID_ARGUMENT", message, null)
+                return null
+            }
         }
         return password
     }
 
     private fun secondsCeil(milliseconds: Long): Long =
         (milliseconds.coerceAtLeast(0L) + 999L) / 1000L
+
+    private fun launchPasswordCheck(
+        result: MethodChannel.Result,
+        vararg passwords: ByteArray,
+        path: String? = null,
+        registryId: String? = null,
+        action: suspend (String) -> Unit
+    ) {
+        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            try {
+                val accepted = passwordRateLimiter.tryAttempt {
+                    pendingUnlock = null
+                    // Creation also uses the single native session, but has no existing vault.
+                    if (path == null) {
+                        action("")
+                        return@tryAttempt
+                    }
+                    val id = File(path).name
+                    if (!withContext(Dispatchers.IO) { passwordRateLimiter.carryOver(id, registryId) }) {
+                        result.error("STORAGE_ERROR", "Could not save authentication state", null)
+                    } else if (!rejectRateLimited(id, result)) {
+                        action(id)
+                    }
+                }
+                if (!accepted) {
+                    result.error("RATE_LIMITED", "Another password check is in progress", null)
+                }
+            } finally {
+                passwords.forEach { VaultEngine.secureZeroize(it) }
+            }
+        }
+    }
 
     private fun rejectRateLimited(vaultId: String?, result: MethodChannel.Result): Boolean {
         val waitMs = if (passwordRateLimiter.isLockedOut(vaultId)) {
@@ -339,6 +381,14 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             "vaultExists" -> handleVaultExists(result)
             "isVaultOpen" -> handleIsVaultOpen(result)
             "getKdfInfo" -> result.success(vaultBridge.getKdfInfo())
+            "newPassphraseRating" -> {
+                val bytes = passwordBytes(call, "password", result) ?: return
+                try {
+                    result.success(VaultEngine.newPassphraseRating(bytes))
+                } finally {
+                    VaultEngine.secureZeroize(bytes)
+                }
+            }
             "createVault" -> handleCreateVault(call, result)
             "openVault" -> handleOpenVault(call, result)
             "closeVault" -> handleCloseVault(result)
@@ -362,7 +412,6 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             "getEntryCount" -> handleGetEntryCount(result)
             "listFiles" -> handleListFiles(result)
             "authenticateBiometric" -> handleAuthenticateBiometric(result)
-            "recordAuthSuccess" -> handleRecordAuthSuccess(call, result)
             // Video methods
             "openVideo" -> handleOpenVideo(call, result)
             "playVideo" -> handlePlayVideo(call, result)
@@ -419,47 +468,40 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     }
     
     private fun handleCreateVault(call: MethodCall, result: MethodChannel.Result) {
-        val passphrase = passwordBytes(call, "passphrase", result, MIN_PASSPHRASE_BYTES) ?: return
-        
-        scope.launch {
-            try {
-                vaultBridge.createVault(passphrase).fold(
-                    onSuccess = { result.success(true) },
-                    onFailure = { e -> reportVaultFailure(e, result, "CREATE_FAILED") }
-                )
-            } finally {
-                VaultEngine.secureZeroize(passphrase)
-            }
+        val passphrase = passwordBytes(call, "passphrase", result, newCredential = true) ?: return
+
+        launchPasswordCheck(result, passphrase) {
+            vaultBridge.createVault(passphrase).fold(
+                onSuccess = { result.success(true) },
+                onFailure = { e -> reportVaultFailure(e, result, "CREATE_FAILED") }
+            )
         }
     }
-    
+
     private fun handleOpenVault(call: MethodCall, result: MethodChannel.Result) {
         val passphrase = passwordBytes(call, "passphrase", result) ?: return
+        val vaultPath = vaultRegistry.legacyPath()
 
-        if (rejectRateLimited(null, result)) {
-            VaultEngine.secureZeroize(passphrase)
-            return
-        }
-        
-        scope.launch {
-            try {
-                vaultBridge.openVault(passphrase).fold(
-                    onSuccess = { result.success(true) },
-                    onFailure = { e ->
-                        if (e is VaultException && e.isAuthError()) {
-                            reportAuthFailure(null, result)
-                        } else {
-                            reportVaultFailure(e, result, "OPEN_FAILED")
-                        }
+        val legacyId = vaultRegistry.listVaults().find { it.filename == "vault.dat" }?.id
+        launchPasswordCheck(result, passphrase, path = vaultPath, registryId = legacyId) { limiterVaultId ->
+            vaultBridge.openVault(passphrase).fold(
+                onSuccess = {
+                    pendingUnlock = PendingUnlock(vaultPath)
+                    result.success(true)
+                },
+                onFailure = { e ->
+                    if (e is VaultException && e.isAuthError()) {
+                        reportAuthFailure(limiterVaultId, result)
+                    } else {
+                        reportVaultFailure(e, result, "OPEN_FAILED")
                     }
-                )
-            } finally {
-                VaultEngine.secureZeroize(passphrase)
-            }
+                }
+            )
         }
     }
-    
+
     private fun handleCloseVault(result: MethodChannel.Result) {
+        pendingUnlock = null
         scope.launch {
             closeMediaPlayers()
             vaultBridge.closeVault()
@@ -1593,19 +1635,21 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             return
         }
         
+        val unlock = pendingUnlock
         secureKeyManager.authenticateWithBiometric(
             activity = currentActivity,
-            onSuccess = { result.success(true) },
+            onSuccess = {
+                if (unlock != null && pendingUnlock === unlock &&
+                    vaultBridge.getCurrentVaultPath() == unlock.path && vaultBridge.isVaultOpen()) {
+                    pendingUnlock = null
+                    passwordRateLimiter.recordSuccess(File(unlock.path).name)
+                }
+                result.success(true)
+            },
             onError = { error -> result.error("AUTH_FAILED", error, null) }
         )
     }
 
-    private fun handleRecordAuthSuccess(call: MethodCall, result: MethodChannel.Result) {
-        val vaultId = call.argument<String>("vaultId")
-        passwordRateLimiter.recordSuccess(vaultId)
-        result.success(true)
-    }
-    
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         val picker = pendingPicker?.takeIf { it.code == requestCode } ?: return false
         pendingPicker = null
@@ -2443,14 +2487,14 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             result.error("ENV_BLOCKED", "Environment not supported", null)
             return
         }
-
-        val limiterVaultId = currentVaultId
-        if (rejectRateLimited(limiterVaultId, result)) {
+        val vaultPath = vaultBridge.getCurrentVaultPath()
+        if (vaultPath == null || !vaultBridge.isVaultOpen()) {
             VaultEngine.secureZeroize(password)
+            result.error("VAULT_LOCKED", "Vault must be unlocked", null)
             return
         }
 
-        scope.launch {
+        launchPasswordCheck(result, password, path = vaultPath) { limiterVaultId ->
             try {
                 vaultBridge.verifyPassword(password).fold(
                     onSuccess = { verified ->
@@ -2467,15 +2511,13 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 )
             } catch (e: Exception) {
                 reportVaultFailure(e, result, "VERIFY_FAILED")
-            } finally {
-                VaultEngine.secureZeroize(password)
             }
         }
     }
 
     private fun handleChangePassword(call: MethodCall, result: MethodChannel.Result) {
         val currentPassword = passwordBytes(call, "currentPassword", result) ?: return
-        val newPassword = passwordBytes(call, "newPassword", result, MIN_PASSPHRASE_BYTES)
+        val newPassword = passwordBytes(call, "newPassword", result, newCredential = true)
         if (newPassword == null) {
             VaultEngine.secureZeroize(currentPassword)
             return
@@ -2486,20 +2528,15 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             result.error("ENV_BLOCKED", "Environment not supported", null)
             return
         }
-        if (!vaultBridge.isVaultOpen()) {
+        val vaultPath = vaultBridge.getCurrentVaultPath()
+        if (vaultPath == null || !vaultBridge.isVaultOpen()) {
             VaultEngine.secureZeroize(currentPassword)
             VaultEngine.secureZeroize(newPassword)
-            result.error("VAULT_LOCKED", "Vault must be unlocked to change password", null)
-            return
-        }
-        val limiterVaultId = currentVaultId
-        if (rejectRateLimited(limiterVaultId, result)) {
-            VaultEngine.secureZeroize(currentPassword)
-            VaultEngine.secureZeroize(newPassword)
+            result.error("VAULT_LOCKED", "Vault must be unlocked", null)
             return
         }
 
-        scope.launch {
+        launchPasswordCheck(result, currentPassword, newPassword, path = vaultPath) { limiterVaultId ->
             try {
                 vaultBridge.changePassword(currentPassword, newPassword).fold(
                     onSuccess = {
@@ -2524,9 +2561,6 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 )
             } catch (e: Exception) {
                 reportVaultFailure(e, result, "CHANGE_FAILED")
-            } finally {
-                VaultEngine.secureZeroize(currentPassword)
-                VaultEngine.secureZeroize(newPassword)
             }
         }
     }
@@ -2547,7 +2581,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
 
     private fun handleCreateVaultWithTitle(call: MethodCall, result: MethodChannel.Result) {
         val title = call.argument<String>("title")
-        val password = passwordBytes(call, "password", result, MIN_PASSPHRASE_BYTES) ?: return
+        val password = passwordBytes(call, "password", result, newCredential = true) ?: return
         if (title == null) {
             VaultEngine.secureZeroize(password)
             result.error("INVALID_ARGUMENT", "title required", null)
@@ -2573,13 +2607,13 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             return
         }
 
-        scope.launch {
+        launchPasswordCheck(result, password) {
             try {
                 // Create vault entry in registry
                 val entry = vaultRegistry.createVaultEntry()
                 if (entry == null) {
                     result.error("REGISTRY_FAILED", "Failed to create vault entry in registry", null)
-                    return@launch
+                    return@launchPasswordCheck
                 }
                 
                 val (vaultId, vaultPath) = entry
@@ -2590,7 +2624,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 if (initResult.isFailure) {
                     vaultRegistry.deleteVault(vaultId)
                     result.error("INIT_FAILED", "Failed to initialize vault engine: ${initResult.exceptionOrNull()?.message}", null)
-                    return@launch
+                    return@launchPasswordCheck
                 }
                 
                 // Create vault at path
@@ -2635,8 +2669,6 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 }
             } catch (e: Exception) {
                 reportVaultFailure(e, result, "CREATE_FAILED")
-            } finally {
-                VaultEngine.secureZeroize(password)
             }
         }
     }
@@ -2722,12 +2754,8 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             result.error("NOT_FOUND", "Vault not found", null)
             return
         }
-        if (rejectRateLimited(vaultId, result)) {
-            VaultEngine.secureZeroize(password)
-            return
-        }
 
-        scope.launch {
+        launchPasswordCheck(result, password, path = vaultPath, registryId = vaultId) { limiterVaultId ->
             var closeWhenDone = false
             try {
                 // Check if the requested vault is already open
@@ -2737,11 +2765,11 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 if (isAlreadyOpen) {
                     val verified = vaultBridge.verifyPassword(password).getOrElse { error ->
                         reportVaultFailure(error, result, "READ_FAILED")
-                        return@launch
+                        return@launchPasswordCheck
                     }
                     if (!verified) {
-                        reportAuthFailure(vaultId, result)
-                        return@launch
+                        reportAuthFailure(limiterVaultId, result)
+                        return@launchPasswordCheck
                     }
                 } else {
                     // Close any currently open vault first
@@ -2753,15 +2781,15 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                     if (openResult.isFailure) {
                         val error = openResult.exceptionOrNull()!!
                         if (error is VaultException && error.isAuthError()) {
-                            reportAuthFailure(vaultId, result)
+                            reportAuthFailure(limiterVaultId, result)
                         } else {
                             reportVaultFailure(error, result, "READ_FAILED")
                         }
-                        return@launch
+                        return@launchPasswordCheck
                     }
                     closeWhenDone = true
                 }
-                passwordRateLimiter.recordSuccess(vaultId)
+                passwordRateLimiter.recordSuccess(limiterVaultId)
                 
                 // Find the title file
                 val files = vaultBridge.listFiles().getOrNull()
@@ -2785,7 +2813,6 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 result.error("READ_FAILED", e.message, null)
             } finally {
                 if (closeWhenDone) vaultBridge.closeVault()
-                VaultEngine.secureZeroize(password)
             }
         }
     }
@@ -2807,12 +2834,8 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             result.error("NOT_FOUND", "Vault not found", null)
             return
         }
-        if (rejectRateLimited(vaultId, result)) {
-            VaultEngine.secureZeroize(password)
-            return
-        }
 
-        scope.launch {
+        launchPasswordCheck(result, password, path = vaultPath, registryId = vaultId) { limiterVaultId ->
             var closeWhenDone = false
             try {
                 // Check if the requested vault is already open
@@ -2822,11 +2845,11 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 if (isAlreadyOpen) {
                     val verified = vaultBridge.verifyPassword(password).getOrElse { error ->
                         reportVaultFailure(error, result, "UPDATE_FAILED")
-                        return@launch
+                        return@launchPasswordCheck
                     }
                     if (!verified) {
-                        reportAuthFailure(vaultId, result)
-                        return@launch
+                        reportAuthFailure(limiterVaultId, result)
+                        return@launchPasswordCheck
                     }
                 } else {
                     // Close any currently open vault first
@@ -2839,15 +2862,15 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                         SecureLog.e("VaultPlugin", "Failed to open vault for title update")
                         val error = openResult.exceptionOrNull()!!
                         if (error is VaultException && error.isAuthError()) {
-                            reportAuthFailure(vaultId, result)
+                            reportAuthFailure(limiterVaultId, result)
                         } else {
                             reportVaultFailure(error, result, "UPDATE_FAILED")
                         }
-                        return@launch
+                        return@launchPasswordCheck
                     }
                     closeWhenDone = true
                 }
-                passwordRateLimiter.recordSuccess(vaultId)
+                passwordRateLimiter.recordSuccess(limiterVaultId)
                 
                 val files = vaultBridge.listFiles().getOrThrow()
                 var titleEntry = files.find { it.name == "__vault_title__" }
@@ -2855,13 +2878,13 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 if (titleEntry == null && pendingTitle != null) {
                     if (vaultBridge.renameFile(pendingTitle.fileId, "__vault_title__").isFailure) {
                         result.error("UPDATE_FAILED", "Failed to recover pending title", null)
-                        return@launch
+                        return@launchPasswordCheck
                     }
                     titleEntry = pendingTitle
                 } else if (pendingTitle != null &&
                     vaultBridge.deleteFile(pendingTitle.fileId).isFailure) {
                     result.error("UPDATE_FAILED", "Failed to remove stale title update", null)
-                    return@launch
+                    return@launchPasswordCheck
                 }
 
                 val titleData = newTitle.toByteArray(Charsets.UTF_8)
@@ -2872,18 +2895,18 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 }
                 if (importResult.isFailure) {
                     result.error("UPDATE_FAILED", "Failed to save new title", null)
-                    return@launch
+                    return@launchPasswordCheck
                 }
 
                 if (titleEntry != null && vaultBridge.deleteFile(titleEntry.fileId).isFailure) {
                     result.error("UPDATE_FAILED", "Failed to replace old title", null)
-                    return@launch
+                    return@launchPasswordCheck
                 }
 
                 val tempId = importResult.getOrThrow()
                 if (vaultBridge.renameFile(tempId, "__vault_title__").isFailure) {
                     result.error("UPDATE_FAILED", "Failed to commit new title", null)
-                    return@launch
+                    return@launchPasswordCheck
                 }
                 
                 result.success(true)
@@ -2891,7 +2914,6 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 result.error("UPDATE_FAILED", e.message, null)
             } finally {
                 if (closeWhenDone) vaultBridge.closeVault()
-                VaultEngine.secureZeroize(password)
             }
         }
     }
@@ -2916,12 +2938,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             return
         }
 
-        if (rejectRateLimited(vaultId, result)) {
-            VaultEngine.secureZeroize(password)
-            return
-        }
-
-        scope.launch {
+        launchPasswordCheck(result, password, path = vaultPath, registryId = vaultId) { limiterVaultId ->
             try {
                 if (vaultBridge.isVaultOpen()) vaultBridge.closeVault()
                 val openResult = vaultBridge.openVaultAtPath(vaultPath, password)
@@ -2929,20 +2946,17 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 if (openResult.isFailure) {
                     val error = openResult.exceptionOrNull()!!
                     if (error is VaultException && error.isAuthError()) {
-                        reportAuthFailure(vaultId, result)
+                        reportAuthFailure(limiterVaultId, result)
                     } else {
                         reportVaultFailure(error, result, "DELETE_FAILED")
                     }
-                    return@launch
+                    return@launchPasswordCheck
                 }
-                passwordRateLimiter.recordSuccess(vaultId)
+                passwordRateLimiter.recordSuccess(limiterVaultId)
                 val success = vaultRegistry.deleteVault(vaultId)
-                if (currentVaultId == vaultId) currentVaultId = null
                 result.success(success)
             } catch (e: Exception) {
                 reportVaultFailure(e, result, "DELETE_FAILED")
-            } finally {
-                VaultEngine.secureZeroize(password)
             }
         }
     }
@@ -2963,26 +2977,17 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             return
         }
 
-        if (rejectRateLimited(vaultId, result)) {
-            VaultEngine.secureZeroize(password)
-            return
-        }
-
-        scope.launch {
-            // Close any currently open vault
-            if (vaultBridge.isVaultOpen()) {
-                vaultBridge.closeVault()
-            }
-
+        launchPasswordCheck(result, password, path = vaultPath, registryId = vaultId) { limiterVaultId ->
             try {
+                if (vaultBridge.isVaultOpen()) vaultBridge.closeVault()
                 vaultBridge.openVaultAtPath(vaultPath, password).fold(
                     onSuccess = {
-                        currentVaultId = vaultId
+                        pendingUnlock = PendingUnlock(vaultPath)
                         result.success(true)
                     },
                     onFailure = { e ->
                         if (e is VaultException && e.isAuthError()) {
-                            reportAuthFailure(vaultId, result)
+                            reportAuthFailure(limiterVaultId, result)
                         } else {
                             reportVaultFailure(e, result, "OPEN_FAILED")
                         }
@@ -2990,8 +2995,6 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 )
             } catch (e: Exception) {
                 reportVaultFailure(e, result, "OPEN_FAILED")
-            } finally {
-                VaultEngine.secureZeroize(password)
             }
         }
     }

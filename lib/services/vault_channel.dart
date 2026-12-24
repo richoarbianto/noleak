@@ -41,6 +41,9 @@ class VaultChannel {
     return result?['ok'] == true;
   }
 
+  static Future<int?> newPassphraseRating(Uint8List password) =>
+      _channel.invokeMethod<int>('newPassphraseRating', {'password': password});
+
   /// Check if vault file exists
   static Future<bool> vaultExists() async {
     return await _channel.invokeMethod<bool>('vaultExists') ?? false;
@@ -211,11 +214,6 @@ class VaultChannel {
       }
       return false;
     }
-  }
-
-  /// Reset rate limiter only after passphrase + biometric have both succeeded.
-  static Future<void> recordAuthSuccess({String? vaultId}) async {
-    await _channel.invokeMethod('recordAuthSuccess', {'vaultId': vaultId});
   }
 
   // Video methods

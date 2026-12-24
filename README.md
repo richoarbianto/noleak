@@ -89,6 +89,9 @@ The policy assumes a trusted Android system and an authentic APK. Other apps wit
 - Configurable idle auto-lock: 10, 15, 20, or 30 seconds.
 - Configurable biometric session re-authentication: 3, 5, or 10 minutes.
 - Secure on-screen keyboard is enabled by default, supports in-app cursor navigation, and can be disabled in settings.
+- New passphrases require at least 12 Unicode code points, an ASCII digit, and an ASCII punctuation mark such as `!` or `#`. The maximum is 1,024 UTF-8 bytes. These checks apply when creating a vault or changing the passphrase. Existing credentials remain valid for their vaults.
+- The offline meter and the native save operation both use [zxcvbn-c 2.7](android/app/src/main/cpp/third_party/zxcvbn/README.md). The bundled dictionaries and pattern checks reject predictable choices. No password or hash is sent to a service. The check does not cover every leaked password.
+- The estimator looks at the first 100 Unicode code points and approximates non-ASCII characters with one byte each. Its dictionaries mostly cover English. A score of 40 estimated bits is the local acceptance threshold. The score is a heuristic, and the full original UTF-8 passphrase goes into Argon2id.
 - Persistent per-vault backoff protects app-mediated password checks, including open, verify, title changes, password changes, and deletion. After five failures, lockout starts at one minute and doubles up to 30 minutes.
 
 ## Supported imports

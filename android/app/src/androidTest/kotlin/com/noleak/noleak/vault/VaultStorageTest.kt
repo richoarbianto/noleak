@@ -1,6 +1,10 @@
 package com.noleak.noleak.vault
 
 import androidx.test.platform.app.InstrumentationRegistry
+import com.noleak.noleak.security.PasswordRateLimiter
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.util.UUID
 import org.junit.After
@@ -14,8 +18,8 @@ class VaultStorageTest {
     private val dir = File(context.cacheDir, UUID.randomUUID().toString())
     private val active = File(dir, "${UUID.randomUUID()}.dat")
     private val backup = File(dir, "${UUID.randomUUID()}.dat")
-    private val first = "initial test password".toByteArray()
-    private val second = "replacement test password".toByteArray()
+    private val first = "initial test password#1".toByteArray()
+    private val second = "replacement test password#2".toByteArray()
 
     @Before fun create() {
         assertTrue(dir.mkdir())
@@ -27,6 +31,66 @@ class VaultStorageTest {
         engine.close()
         for (file in listOf(active, backup)) VaultCheckpoint(context, file.path).delete()
         dir.deleteRecursively()
+    }
+
+    @Test fun authenticationGateSpansSuspensionAndPreservesBackoff() = runBlocking {
+        val limiter = PasswordRateLimiter.getInstance(context)
+        val oldId = UUID.randomUUID().toString()
+        val filename = active.name
+        val started = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        try {
+            val firstAttempt = async {
+                limiter.tryAttempt {
+                    started.complete(Unit)
+                    resume.await()
+                    assertEquals(4, limiter.recordFailure(oldId))
+                }
+            }
+            started.await()
+            val overlapping = limiter.tryAttempt { fail("Unexpected concurrent check") }
+            resume.complete(Unit)
+            assertFalse(overlapping)
+            assertTrue(firstAttempt.await())
+            assertTrue(limiter.tryAttempt {
+                assertTrue(limiter.carryOver(filename, oldId))
+                assertEquals(1, limiter.getFailedAttempts(filename))
+                assertEquals(0, limiter.getFailedAttempts(oldId))
+                assertTrue(limiter.getBackoffMs(filename) > 0)
+            })
+            val cancelled = async {
+                limiter.tryAttempt {
+                    started.await()
+                    kotlinx.coroutines.awaitCancellation()
+                }
+            }
+            kotlinx.coroutines.yield()
+            cancelled.cancel()
+            cancelled.join()
+            assertTrue(limiter.tryAttempt {})
+        } finally {
+            resume.complete(Unit)
+            limiter.recordSuccess(filename)
+            limiter.recordSuccess(oldId)
+        }
+    }
+
+    @Test fun newPassphrasesCheckedAtBothBoundaries() {
+        val original = active.readBytes()
+        engine.openAtPath(active.path, first).getOrThrow()
+        assertTrue(VaultEngine.newPassphraseRating("🔐oR4!dGzBqW9".toByteArray()) >= 2)
+        for (pattern in listOf("NoLeak123456!", "aaaaaaaaaaa1!", "🔐".repeat(12) + "1!", "Qwerty123456!")) {
+            val bytes = pattern.toByteArray()
+            assertEquals(1, VaultEngine.newPassphraseRating(bytes))
+            assertTrue(engine.changePassword(first, bytes).isFailure)
+        }
+        for (input in listOf("missingdigit!", "missingsymbol1", "🔐🔐🔐1!", "a".repeat(1023) + "1!")) {
+            val bytes = input.toByteArray()
+            assertEquals(0, VaultEngine.newPassphraseRating(bytes))
+            assertTrue(engine.changePassword(first, bytes).isFailure)
+        }
+        assertEquals(0, VaultEngine.newPassphraseRating(ByteArray(15) { 0xff.toByte() }))
+        assertArrayEquals(original, active.readBytes())
     }
 
     @Test fun localCheckpointRejectsRollbackAndKeepsImportsIndependent() {
@@ -78,6 +142,10 @@ class VaultStorageTest {
             id = added.id
             val restored = checkNotNull(registry.getVaultPath(added.id))
             assertNotEquals(active.path, restored)
+            assertNull(registry.getVaultPath("./" + added.filename))
+            assertNull(registry.getVaultPath(restored))
+            if (added.id != added.filename) assertNull(registry.getVaultPath(added.filename))
+            assertFalse(registry.deleteVault("./" + added.filename))
             assertEquals(before.size + 1, registry.listVaults().size)
             engine.openAtPath(restored, first).getOrThrow()
             engine.close()

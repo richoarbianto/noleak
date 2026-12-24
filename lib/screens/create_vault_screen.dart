@@ -21,6 +21,7 @@ import '../services/vault_state_manager.dart';
 import '../services/vault_channel.dart';
 import '../services/app_settings.dart';
 import '../widgets/secure_keyboard.dart';
+import '../widgets/password_strength_meter.dart';
 import '../services/transfer_progress_service.dart';
 import '../utils/secure_passphrase.dart';
 
@@ -37,6 +38,9 @@ class CreateVaultScreen extends StatefulWidget {
 }
 
 class _CreateVaultScreenState extends State<CreateVaultScreen> {
+  late final _check = NewPassphraseCheck(_passphraseController, () {
+    if (mounted) setState(() {});
+  });
   final _passphraseController = TextEditingController();
   final _confirmController = TextEditingController();
   final _transferProgressService = TransferProgressService.instance;
@@ -67,69 +71,20 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
 
   @override
   void dispose() {
+    _check.dispose();
     _transferProgressSub?.cancel();
     SecurePassphrase.disposeController(_passphraseController);
     SecurePassphrase.disposeController(_confirmController);
     super.dispose();
   }
 
-  double _getStrength() {
-    if (!SecurePassphrase.controllerWithinLimit(_passphraseController)) {
-      return 0;
-    }
-    final pass = SecurePassphrase.fromController(_passphraseController);
-    if (pass.isEmpty) return 0;
-
-    try {
-      double strength = 0;
-
-      if (pass.length >= minPassphraseLength) strength += 0.25;
-      if (pass.length >= 16) strength += 0.15;
-      if (pass.length >= 20) strength += 0.1;
-
-      if (pass.any((b) => b >= 0x61 && b <= 0x7a)) strength += 0.1;
-      if (pass.any((b) => b >= 0x41 && b <= 0x5a)) strength += 0.1;
-      if (pass.any((b) => b >= 0x30 && b <= 0x39)) strength += 0.15;
-      if (pass.any((b) => !((b >= 0x30 && b <= 0x39) ||
-          (b >= 0x41 && b <= 0x5a) ||
-          (b >= 0x61 && b <= 0x7a)))) strength += 0.15;
-
-      return strength.clamp(0, 1);
-    } finally {
-      SecurePassphrase.zeroize(pass);
-    }
-  }
-
-  Color _getStrengthColor() {
-    final strength = _getStrength();
-    if (strength < 0.3) return Colors.red;
-    if (strength < 0.6) return Colors.orange;
-    if (strength < 0.8) return Colors.yellow;
-    return Colors.green;
-  }
-
-  String _getStrengthText() {
-    final strength = _getStrength();
-    if (strength < 0.3) return 'Weak';
-    if (strength < 0.6) return 'Fair';
-    if (strength < 0.8) return 'Good';
-    return 'Strong';
-  }
-
   bool _isValid() {
-    return _meetsPassphraseRules() &&
+    return _check.accepted &&
         SecurePassphrase.controllersMatch(
           _passphraseController,
           _confirmController,
         );
   }
-
-  bool _meetsPassphraseRules() =>
-      SecurePassphrase.controllerWithinLimit(_passphraseController) &&
-      SecurePassphrase.controllerLength(_passphraseController) >=
-          minPassphraseLength &&
-      SecurePassphrase.controllerHasNumber(_passphraseController) &&
-      SecurePassphrase.controllerHasSymbol(_passphraseController);
 
   Future<void> _createVault() async {
     if (!_isValid()) return;
@@ -143,6 +98,7 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
 
     final passphrase = SecurePassphrase.fromController(_passphraseController);
     SecurePassphrase.clearController(_passphraseController);
+    _check.changed('');
     SecurePassphrase.clearController(_confirmController);
     try {
       await widget.stateManager.createVault(passphrase);
@@ -259,17 +215,17 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
                       controller: _passphraseController,
                       secureInput: true,
                       obscureText: _obscurePassphrase,
-                      onChanged: (_) => setState(() {}),
+                      onChanged: _check.changed,
                     );
                   }
                 },
-                onChanged: (_) => setState(() {}),
+                onChanged: _check.changed,
                 style: const TextStyle(color: Colors.white),
                 decoration: InputDecoration(
                   labelText: 'Passphrase',
                   labelStyle: TextStyle(color: Colors.grey[400]),
                   hintText:
-                      'Min $minPassphraseLength chars + 1 number + 1 symbol',
+                      'Min $minPassphraseLength chars + 1 digit + 1 symbol (!, #, …)',
                   hintStyle: TextStyle(color: Colors.grey[600]),
                   filled: true,
                   fillColor: Colors.grey[800],
@@ -298,41 +254,8 @@ class _CreateVaultScreenState extends State<CreateVaultScreen> {
               ),
               const SizedBox(height: 8),
 
-              if (!SecurePassphrase.controllerIsEmpty(_passphraseController) &&
-                  !_meetsPassphraseRules())
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Text(
-                    'Must include at least 1 number and 1 symbol',
-                    style: TextStyle(color: Colors.red[300], fontSize: 12),
-                    textAlign: TextAlign.left,
-                  ),
-                ),
-
-              // Strength indicator
-              if (!SecurePassphrase.controllerIsEmpty(
-                  _passphraseController)) ...[
-                Row(
-                  children: [
-                    Expanded(
-                      child: LinearProgressIndicator(
-                        value: _getStrength(),
-                        backgroundColor: Colors.grey[700],
-                        valueColor: AlwaysStoppedAnimation(_getStrengthColor()),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Text(
-                      _getStrengthText(),
-                      style: TextStyle(
-                        color: _getStrengthColor(),
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-              ],
+              PasswordStrengthMeter(check: _check),
+              const SizedBox(height: 16),
 
               // Confirm field
               TextField(

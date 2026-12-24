@@ -8,6 +8,7 @@
  */
 
 #include "vault_engine.h"
+#include "third_party/zxcvbn/zxcvbn.h"
 #include <android/log.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1241,6 +1242,75 @@ static void free_entries_array(vault_entry_t *entries, uint32_t count) {
   free(entries);
 }
 
+// Count Unicode scalar values without making another copy. Apply these rules
+// only to newly chosen passphrases, never to an existing unlock credential.
+static int new_passphrase_format(const uint8_t *pass, size_t len) {
+  if (!pass || len < VAULT_MIN_PASSPHRASE_LEN || len > 1024)
+    return 0;
+  size_t count = 0;
+  int digit = 0, symbol = 0;
+  for (size_t i = 0; i < len; count++) {
+    uint8_t b = pass[i++];
+    if (b < 0x80) {
+      if (b < 0x20 || b == 0x7f)
+        return 0;
+      digit |= b >= '0' && b <= '9';
+      symbol |= (b >= '!' && b <= '/') || (b >= ':' && b <= '@') ||
+                (b >= '[' && b <= '`') || (b >= '{' && b <= '~');
+      continue;
+    }
+    if (b < 0xc2 || b > 0xf4)
+      return 0;
+    size_t more = b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3;
+    if (more > len - i)
+      return 0;
+    // Reject overlong sequences, surrogates and values above U+10FFFF.
+    if ((b == 0xe0 && pass[i] < 0xa0) || (b == 0xed && pass[i] >= 0xa0) ||
+        (b == 0xf0 && pass[i] < 0x90) || (b == 0xf4 && pass[i] >= 0x90))
+      return 0;
+    for (size_t j = 0; j < more; j++)
+      if ((pass[i++] & 0xc0) != 0x80)
+        return 0;
+  }
+  return count >= VAULT_MIN_PASSPHRASE_LEN && digit && symbol;
+}
+
+int vault_new_passphrase_rating(const uint8_t *pass, size_t len) {
+  if (!new_passphrase_format(pass, len))
+    return 0;
+
+  // zxcvbn-c scores single-byte input. Map each non-ASCII scalar to one
+  // high byte for estimation only. Repeated characters stay repeated.
+  // Bound work to the library's detailed matching window. Always derive
+  // the key from the full, unmodified UTF-8 bytes.
+  char estimate[101] = {0};
+  size_t n = 0;
+  for (size_t i = 0; i < len && n < sizeof(estimate) - 1;) {
+    uint8_t b = pass[i++];
+    if (b < 0x80) {
+      estimate[n++] = (char)b;
+    } else {
+      size_t more = b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3;
+      uint32_t value = b & (0x3f >> more);
+      for (size_t j = 0; j < more; j++)
+        value = (value << 6) | (pass[i++] & 0x3f);
+      estimate[n++] = (char)(0x80 | (value & 0x7f));
+    }
+  }
+  const char *context[] = {"noleak", "vault", "android", "katasandi",
+                           "sandi", "rahasia", "indonesia", NULL};
+  double bits = ZxcvbnMatch(estimate, context, NULL);
+  sodium_memzero(estimate, sizeof(estimate));
+  // Local policy cutoffs, not measured entropy or a time-to-crack promise.
+  if (bits >= 60.0)
+    return 3;
+  return bits >= 40.0 ? 2 : 1;
+}
+
+int vault_valid_new_passphrase(const uint8_t *pass, size_t len) {
+  return vault_new_passphrase_rating(pass, len) >= 2;
+}
+
 int vault_create(const char *path, const uint8_t *passphrase, size_t pass_len) {
   if (!path || !passphrase)
     return VAULT_ERR_INVALID_PARAM;
@@ -1248,8 +1318,8 @@ int vault_create(const char *path, const uint8_t *passphrase, size_t pass_len) {
   int result = vault_init();
   if (result != VAULT_OK)
     return result;
-  if (pass_len < VAULT_MIN_PASSPHRASE_LEN)
-    return VAULT_ERR_PASSPHRASE_TOO_SHORT;
+  if (!vault_valid_new_passphrase(passphrase, pass_len))
+    return VAULT_ERR_WEAK_PASSPHRASE;
 
   remove_stale_temp_file(path);
   if (access(path, F_OK) == 0)
@@ -2504,9 +2574,8 @@ int vault_change_password(const uint8_t *old_passphrase, size_t old_pass_len,
     return VAULT_ERR_INVALID_PARAM;
   }
 
-  if (old_pass_len < VAULT_MIN_PASSPHRASE_LEN ||
-      new_pass_len < VAULT_MIN_PASSPHRASE_LEN) {
-    return VAULT_ERR_PASSPHRASE_TOO_SHORT;
+  if (!old_pass_len || !vault_valid_new_passphrase(new_passphrase, new_pass_len)) {
+    return VAULT_ERR_WEAK_PASSPHRASE;
   }
 
   if (!g_vault.is_open || !g_vault.path) {
