@@ -1,7 +1,6 @@
 package com.noleak.noleak.vault
 
 import android.content.Context
-import android.net.Uri
 import com.noleak.noleak.security.SecureLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -76,11 +75,11 @@ class StreamingImportHandler(private val context: Context) {
      * Import a file using streaming with progress updates
      * Returns a Flow of ImportProgress for UI updates
      */
-    fun importFileStreaming(uri: Uri, targetName: String? = null): Flow<ImportProgress> = flow {
-        SecureLog.d(TAG, "Starting streaming import for $uri (target: $targetName)")
+    fun importFileStreaming(document: LocalDocument, targetName: String? = null): Flow<ImportProgress> = flow {
+        SecureLog.d(TAG, "Starting streaming import for local document")
         
         // Validate file
-        val validation = safFileHandler.validateFile(uri)
+        val validation = safFileHandler.validateFile(document)
         if (validation !is SafFileHandler.FileValidationResult.Valid) {
             val error = when (validation) {
                 is SafFileHandler.FileValidationResult.TooLarge -> 
@@ -104,7 +103,7 @@ class StreamingImportHandler(private val context: Context) {
 
         
         // Compute source hash for resume verification
-        val sourceHash = computeSourceHash(uri, validation.size)
+        val sourceHash = computeSourceHash(document, validation.size)
         if (sourceHash == null) {
             emit(ImportProgress(ByteArray(16), 0, validation.size, 0, 0, 
                 error = "Failed to compute source hash"))
@@ -113,7 +112,7 @@ class StreamingImportHandler(private val context: Context) {
         
         // Start or resume streaming import
         val startResult = vaultEngine.streamingStart(
-            sourceUri = uri.toString(),
+            sourceUri = document.uri.toString(),
             sourceHash = sourceHash,
             name = targetName ?: validation.name,
             mime = validation.mimeType,
@@ -139,7 +138,7 @@ class StreamingImportHandler(private val context: Context) {
         // Open input stream and skip to resume position
         var inputStream: InputStream? = null
         try {
-            inputStream = context.contentResolver.openInputStream(uri)
+            inputStream = context.contentResolver.openInputStream(document.uri)
             if (inputStream == null) {
                 emit(ImportProgress(importId, 0, validation.size, 0, totalChunks, 
                     error = "Failed to open file"))
@@ -247,12 +246,12 @@ class StreamingImportHandler(private val context: Context) {
      * Compute source hash for resume verification
      * Hash = SHA256(first 1MB || last 1MB || file_size)
      */
-    private suspend fun computeSourceHash(uri: Uri, fileSize: Long): ByteArray? = withContext(Dispatchers.IO) {
+    private suspend fun computeSourceHash(document: LocalDocument, fileSize: Long): ByteArray? = withContext(Dispatchers.IO) {
         val firstMb = ByteArray(minOf(StreamingConstants.HASH_SAMPLE_SIZE.toLong(), fileSize).toInt())
         var lastMb: ByteArray? = null
         try {
             val sampleSize = StreamingConstants.HASH_SAMPLE_SIZE.toLong()
-            val firstInput = context.contentResolver.openInputStream(uri) ?: return@withContext null
+            val firstInput = context.contentResolver.openInputStream(document.uri) ?: return@withContext null
             firstInput.use { input ->
                 var read = 0
                 while (read < firstMb.size) {
@@ -266,7 +265,7 @@ class StreamingImportHandler(private val context: Context) {
             if (fileSize > sampleSize * 2) {
                 val lastBuffer = ByteArray(sampleSize.toInt())
                 lastMb = lastBuffer
-                val lastInput = context.contentResolver.openInputStream(uri)
+                val lastInput = context.contentResolver.openInputStream(document.uri)
                     ?: return@withContext null
                 lastInput.use { input ->
                     if (!skipFully(input, fileSize - sampleSize)) {
@@ -310,7 +309,7 @@ class StreamingImportHandler(private val context: Context) {
      * Resume a pending import
      * User must provide the same source file URI
      */
-    fun resumeImport(importId: ByteArray, uri: Uri): Flow<ImportProgress> = flow {
+    fun resumeImport(importId: ByteArray, document: LocalDocument): Flow<ImportProgress> = flow {
         val state = vaultEngine.streamingGetState(importId)
         if (state == null) {
             emit(ImportProgress(importId, 0, 0, 0, 0, error = "Import not found"))
@@ -318,7 +317,7 @@ class StreamingImportHandler(private val context: Context) {
         }
         
         // Verify source file hasn't changed
-        val currentHash = computeSourceHash(uri, state.fileSize)
+        val currentHash = computeSourceHash(document, state.fileSize)
         if (currentHash == null) {
             emit(ImportProgress(importId, 0, state.fileSize, 0, state.totalChunks,
                 error = "Failed to verify source file"))
@@ -326,6 +325,6 @@ class StreamingImportHandler(private val context: Context) {
         }
         
         // Continue with normal import flow - it will auto-resume
-        importFileStreaming(uri).collect { emit(it) }
+        importFileStreaming(document).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
 }

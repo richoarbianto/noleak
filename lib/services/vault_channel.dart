@@ -354,7 +354,7 @@ class VaultChannel {
         false;
   }
 
-  /// Export encrypted vault container via SAF (ACTION_CREATE_DOCUMENT)
+  /// Export an encrypted vault into a verified local folder.
   static Future<bool> exportVault() async {
     return await _channel.invokeMethod<bool>('exportVault') ?? false;
   }
@@ -442,12 +442,8 @@ class VaultChannel {
 
   /// Pick vault file only (returns URI string, doesn't import)
   /// Use this for 2-step import to show progress indicator in Flutter UI
-  static Future<String?> pickVaultFile() async {
-    try {
-      return await _channel.invokeMethod<String>('pickVaultFile');
-    } on PlatformException {
-      return null;
-    }
+  static Future<String?> pickVaultFile() {
+    return _channel.invokeMethod<String>('pickVaultFile');
   }
 
   /// Import vault from URI (with progress via TransferProgressService)
@@ -508,13 +504,9 @@ class VaultChannel {
 
   /// Export a specific vault
   static Future<bool> exportVaultById({required String vaultId}) async {
-    try {
-      return await _channel.invokeMethod<bool>('exportVaultById', {
-            'vaultId': vaultId,
-          }) ??
-          false;
-    } on PlatformException {
-      return false;
-    }
+    return await _channel.invokeMethod<bool>('exportVaultById', {
+          'vaultId': vaultId,
+        }) ??
+        false;
   }
 }

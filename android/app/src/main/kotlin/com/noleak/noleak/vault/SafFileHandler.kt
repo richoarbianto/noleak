@@ -1,7 +1,6 @@
 package com.noleak.noleak.vault
 
 import android.content.Context
-import android.net.Uri
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import java.io.ByteArrayOutputStream
@@ -95,17 +94,17 @@ class SafFileHandler(private val context: Context) {
     /**
      * Get MIME type from URI
      */
-    fun getMimeType(uri: Uri): String? {
-        return context.contentResolver.getType(uri)
+    fun getMimeType(document: LocalDocument): String? {
+        return context.contentResolver.getType(document.uri)
     }
     
     /**
      * Get file name from URI
      */
-    fun getFileName(uri: Uri): String {
+    fun getFileName(document: LocalDocument): String {
         var name = "unknown"
         
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        context.contentResolver.query(document.uri, null, null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 if (nameIndex >= 0) {
@@ -120,11 +119,11 @@ class SafFileHandler(private val context: Context) {
     /**
      * Get file size from URI
      */
-    fun getFileSize(uri: Uri): Long {
+    fun getFileSize(document: LocalDocument): Long {
         var size = 0L
         
         // Try query first
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        context.contentResolver.query(document.uri, null, null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
                 if (sizeIndex >= 0) {
@@ -136,7 +135,7 @@ class SafFileHandler(private val context: Context) {
         // Fallback: try to get size from file descriptor
         if (size <= 0) {
             try {
-                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                context.contentResolver.openFileDescriptor(document.uri, "r")?.use { pfd ->
                     size = pfd.statSize
                 }
             } catch (_: Exception) {
@@ -150,9 +149,9 @@ class SafFileHandler(private val context: Context) {
     /**
      * Open file for reading
      */
-    fun openFileForRead(uri: Uri): InputStream? {
+    fun openFileForRead(document: LocalDocument): InputStream? {
         return try {
-            context.contentResolver.openInputStream(uri)
+            context.contentResolver.openInputStream(document.uri)
         } catch (e: Exception) {
             null
         }
@@ -163,10 +162,10 @@ class SafFileHandler(private val context: Context) {
      * SECURITY: Only for small files (<10MB). For large files use streaming.
      * Zeroizes read buffer after use.
      */
-    fun readFileBytes(uri: Uri): ByteArray? {
+    fun readFileBytes(document: LocalDocument): ByteArray? {
         val readBuffer = ByteArray(16384)
         return try {
-            context.contentResolver.openInputStream(uri)?.use { inputStream ->
+            context.contentResolver.openInputStream(document.uri)?.use { inputStream ->
                 val buffer = ByteArrayOutputStream()
                 var bytesRead: Int
                 
@@ -191,8 +190,8 @@ class SafFileHandler(private val context: Context) {
      * Check if file should use streaming (large file)
      * SECURITY: Use streaming for any file > 10MB to prevent OOM
      */
-    fun shouldUseStreaming(uri: Uri, mimeType: String): Boolean {
-        val size = getFileSize(uri)
+    fun shouldUseStreaming(document: LocalDocument, mimeType: String): Boolean {
+        val size = getFileSize(document)
         return size > STREAMING_THRESHOLD ||
             !hasDedicatedPreview(mimeType) ||
             (usesBoundedTextPreview(mimeType) && size > TEXT_PREVIEW_LIMIT)
@@ -204,13 +203,13 @@ class SafFileHandler(private val context: Context) {
      * @param onChunk Callback receives chunk data and index. Chunk is zeroized after callback returns.
      */
     fun readFileChunked(
-        uri: Uri,
+        document: LocalDocument,
         chunkSize: Int = 1024 * 1024,
         onChunk: (ByteArray, Int) -> Boolean
     ): Boolean {
         val buffer = ByteArray(chunkSize)
         return try {
-            context.contentResolver.openInputStream(uri)?.use { inputStream ->
+            context.contentResolver.openInputStream(document.uri)?.use { inputStream ->
                 var chunkIndex = 0
                 var bytesRead: Int
                 
@@ -246,15 +245,15 @@ class SafFileHandler(private val context: Context) {
     /**
      * Validate file for import
      */
-    fun validateFile(uri: Uri): FileValidationResult {
-        val name = getFileName(uri)
-        val reportedMime = getMimeType(uri)?.lowercase()
+    fun validateFile(document: LocalDocument): FileValidationResult {
+        val name = getFileName(document)
+        val reportedMime = getMimeType(document)?.lowercase()
         val mimeType = if (reportedMime.isNullOrBlank() ||
             reportedMime == "application/octet-stream") {
             resolveMimeFromName(name) ?: "application/octet-stream"
         } else reportedMime
 
-        val size = getFileSize(uri)
+        val size = getFileSize(document)
         if (size < 0L) {
             return FileValidationResult.UnknownSize
         }

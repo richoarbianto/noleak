@@ -55,7 +55,7 @@ class VaultDashboardScreen extends StatefulWidget {
 }
 
 class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
-  String _authError(Object error, String fallback) =>
+  String _platformError(Object error, String fallback) =>
       error is PlatformException ? (error.message ?? fallback) : fallback;
 
   final _transferProgressService = TransferProgressService.instance;
@@ -194,21 +194,16 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
   }
 
   Future<void> _importVault() async {
-    // Step 1: Pick file first (quick, no loading indicator)
-    final uri = await VaultChannel.pickVaultFile();
-    if (uri == null) {
-      // User cancelled picker
-      return;
-    }
-
-    // Step 2: NOW show loading indicator after file is selected
-    setState(() {
-      _isImporting = true;
-      _importProgress = 0;
-    });
-
     Map<String, dynamic>? importedVault;
     try {
+      final uri = await VaultChannel.pickVaultFile();
+      if (uri == null || !mounted) return;
+
+      setState(() {
+        _isImporting = true;
+        _importProgress = 0;
+      });
+
       // Import from URI with progress tracking
       final result = await VaultChannel.importVaultFromUri(uri);
       importedVault = result;
@@ -325,7 +320,7 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(_authError(e, 'Incorrect password')),
+            content: Text(_platformError(e, 'Incorrect password')),
             backgroundColor: CyberpunkTheme.error,
           ),
         );
@@ -385,7 +380,7 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(_authError(e, 'Incorrect password')),
+            content: Text(_platformError(e, 'Incorrect password')),
             backgroundColor: CyberpunkTheme.error,
           ),
         );
@@ -464,7 +459,7 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
   Future<void> _exportVault(VaultInfo vault) async {
     final password =
         await _askPassword('Export Vault',
-            'Enter your password, then confirm with biometrics to export.');
+            'Enter your password, confirm with biometrics, then choose a local folder.');
     if (password == null) return;
 
     try {
@@ -474,7 +469,7 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(_authError(e, 'Incorrect password')),
+            content: Text(_platformError(e, 'Incorrect password')),
             backgroundColor: CyberpunkTheme.error,
           ),
         );
@@ -506,11 +501,11 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
           ),
         );
       }
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Export failed'),
+          SnackBar(
+            content: Text(_platformError(e, 'Export failed')),
             backgroundColor: CyberpunkTheme.error,
           ),
         );

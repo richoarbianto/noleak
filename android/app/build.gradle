@@ -66,6 +66,7 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
         // Optional signature allowlist (comma-separated SHA-256 hex)
         buildConfigField "String", "EXPECTED_SIGNATURES", "\"${signatureAllowlist}\""
@@ -74,10 +75,16 @@ android {
         externalNativeBuild {
             cmake {
                 cppFlags ""
-                arguments "-DANDROID_STL=c++_shared"
+                // The vault engine and libsodium are C-only.
+                arguments "-DANDROID_STL=none"
             }
         }
         
+    }
+
+    // AGP 8.1 cannot guarantee 16 KB ZIP alignment for uncompressed JNI libraries.
+    packagingOptions {
+        jniLibs.useLegacyPackaging = true
     }
 
     signingConfigs {
@@ -113,7 +120,44 @@ flutter {
     source = "../.."
 }
 
+// Inspect the packaged manifests, including split APKs and SDK-specific permissions.
+// No task outputs: run the check even when Gradle reuses a cached package.
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        def suffix = variant.name.capitalize()
+        def apkDir = variant.artifacts.get(com.android.build.api.artifact.SingleArtifact.APK.INSTANCE)
+        def aapt2 = sdkComponents.sdkDirectory.get().file(
+                "build-tools/${android.buildToolsVersion}/aapt2" + (System.properties['os.name'].startsWith('Windows') ? '.exe' : '')
+        ).asFile
+        def verify = tasks.register("verify${suffix}Offline") {
+            inputs.dir(apkDir)
+            doLast {
+                def apks = fileTree(apkDir).matching { include '**/*.apk' }.files
+                if (apks.empty) throw new GradleException("No release APK found to verify")
+                apks.each { apk ->
+                    def output = new ByteArrayOutputStream()
+                    exec {
+                        commandLine aapt2, 'dump', 'permissions', apk
+                        standardOutput = output
+                    }
+                    def permissions = output.toString('UTF-8')
+                    if (permissions.readLines().find() != "package: ${variant.applicationId.get()}") {
+                        throw new GradleException("Cannot verify permissions for ${apk.name}")
+                    }
+                    if (permissions.contains('android.permission.INTERNET')) {
+                        throw new GradleException("${apk.name} requests android.permission.INTERNET")
+                    }
+                    logger.lifecycle("Verified offline APK: ${apk.name}")
+                }
+            }
+        }
+        tasks.matching { it.name == "package${suffix}" }.configureEach { finalizedBy(verify) }
+        tasks.matching { it.name == "assemble${suffix}" }.configureEach { dependsOn(verify) }
+    }
+}
+
 dependencies {
+    androidTestImplementation "androidx.test:runner:1.5.2"
     // Biometric authentication
     implementation "androidx.biometric:biometric:1.1.0"
     

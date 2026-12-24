@@ -54,7 +54,15 @@ NoLeak has no cloud sync, remote account, server-side recovery, or passphrase re
 - Create virtual folders inside a vault.
 - Search, rename, move, copy, export, and delete files.
 - Rename or recursively delete folders and their contents.
-- Export individual files as plaintext only after an explicit warning; encrypted vault export remains a separate workflow.
+- Export individual files as plaintext only after an explicit warning. Encrypted vault export remains a separate workflow.
+
+### Offline storage
+
+In the Android picker, open **Internal storage** or a mounted SD card and browse to the file or folder. For exports, choose a writable subfolder such as `Documents/NoLeak`. NoLeak creates the file there using the original file name or `vault_export.dat` for an encrypted backup. Android may add a suffix if the name already exists. Folder access is temporary.
+
+NoLeak requests local results and checks the storage provider, document ID and mounted volume before using a selection. It accepts only the platform-signed Android external storage provider without internet permission. Cloud providers, cached cloud documents and unverified locations are blocked. If a shortcut such as Downloads uses another provider, browse to the same folder through internal storage. On devices without a compatible provider the transfer is refused. There is no setting to enable network access.
+
+The policy assumes a trusted Android system and an authentic APK. Other apps with access to exported files can still copy or sync them.
 
 ### Secure previews and playback
 
@@ -223,6 +231,8 @@ flutter analyze lib
 flutter test
 ```
 
+Run `cd android && ./gradlew :app:connectedDebugAndroidTest` with an Android test device or emulator attached to exercise the picker policy and native library loading.
+
 Debug builds compile, but runtime security checks intentionally reject debuggable packages. Use a correctly signed release build to exercise the complete vault flow on a supported physical device.
 
 ## Release build
@@ -243,6 +253,8 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 export NOLEAK_SIGNATURE_SHA256="AABBCCDD..."
 flutter build apk --release
 ```
+
+Gradle runs `verifyReleaseOffline` before Flutter copies the release APK. The check uses the Android SDK's `aapt2` on each packaged APK and fails if it cannot inspect the permissions or finds `android.permission.INTERNET`.
 
 Release APK output:
 

@@ -185,6 +185,9 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
     widget.onLogout?.call();
   }
 
+  String _transferError(Object error, String fallback) =>
+      error is PlatformException ? (error.message ?? fallback) : fallback;
+
   Future<void> _importFile() async {
     final sessionId = DateTime.now().microsecondsSinceEpoch;
 
@@ -262,7 +265,7 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Import failed: $e'),
+            content: Text(_transferError(e, 'Import failed')),
             backgroundColor: CyberpunkTheme.error,
           ),
         );
@@ -390,7 +393,7 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Import folder failed: $e'),
+            content: Text(_transferError(e, 'Import folder failed')),
             backgroundColor: CyberpunkTheme.error,
           ),
         );
@@ -699,7 +702,7 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'Enter your password, then confirm with biometrics to export.',
+                'Enter your password, confirm with biometrics, then choose a local folder.',
                 style: TextStyle(color: CyberpunkTheme.textSecondary),
               ),
               const SizedBox(height: 16),
@@ -821,7 +824,7 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
       SecurePassphrase.zeroize(password);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('Export failed: $e'),
+          content: Text(_transferError(e, 'Export failed')),
           backgroundColor: CyberpunkTheme.error,
         ));
       }
@@ -1036,7 +1039,7 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'You are about to export "${entry.name}" outside the vault.',
+              'Choose a local folder for "${entry.name}" outside the vault.',
               style: const TextStyle(color: CyberpunkTheme.textPrimary),
             ),
             const SizedBox(height: 16),
@@ -1136,7 +1139,7 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Export failed: $e'),
+            content: Text(_transferError(e, 'Export failed')),
             backgroundColor: CyberpunkTheme.error,
           ),
         );

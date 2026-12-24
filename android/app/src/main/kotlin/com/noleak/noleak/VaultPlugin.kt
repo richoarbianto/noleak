@@ -27,6 +27,8 @@ import com.noleak.noleak.audio.AudioPlayerManager
 import com.noleak.noleak.security.SecureKeyManager
 import com.noleak.noleak.security.SecurityManager
 import com.noleak.noleak.security.PlaintextScanner
+import com.noleak.noleak.vault.LocalDocument
+import com.noleak.noleak.vault.LocalPicker
 import com.noleak.noleak.vault.SafFileHandler
 import com.noleak.noleak.vault.StreamingImportHandler
 import com.noleak.noleak.vault.VaultBridge
@@ -66,6 +68,7 @@ import kotlin.math.sqrt
 import com.noleak.noleak.security.SecureLog
 import com.noleak.noleak.security.PasswordRateLimiter
 import java.security.SecureRandom
+import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
@@ -101,6 +104,9 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         private const val IMPORT_VAULT_REQUEST = 1003
         private const val PICK_FOLDER_REQUEST = 1004
         private const val EXPORT_FILE_REQUEST = 1005
+        private const val IMPORT_VAULT_WITH_TITLE_REQUEST = 1006
+        private const val IMPORT_VAULT_FILE_REQUEST = 1007
+        private const val PICK_VAULT_FILE_REQUEST = 1008
         private const val MIN_PASSPHRASE_BYTES = 12
         private const val MAX_PASSPHRASE_BYTES = 1024
         private const val VAULT_IMPORT_RESERVE_BYTES = 256L * 1024 * 1024
@@ -118,14 +124,17 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     
     private lateinit var channel: MethodChannel
     private var activity: Activity? = null
-    private var pendingResult: MethodChannel.Result? = null
-    private var pendingFolderResult: MethodChannel.Result? = null
-    private data class VaultExport(val path: String, val token: LongArray, val result: MethodChannel.Result)
+    private data class PendingPicker(
+        val code: Int,
+        val kind: LocalPicker,
+        val result: MethodChannel.Result,
+        val cancelled: Any?,
+        val onSelected: suspend (LocalDocument) -> Any?
+    )
+    private var pendingPicker: PendingPicker? = null
+    private data class VaultExport(val path: String, val token: LongArray)
     private var pendingExport: VaultExport? = null
-    private var pendingImportResult: MethodChannel.Result? = null
-    private var pendingExportFileResult: MethodChannel.Result? = null
-    private var pendingExportFileId: ByteArray? = null
-    
+
     private lateinit var vaultBridge: VaultBridge
     private lateinit var vaultRegistry: VaultRegistry
     private lateinit var securityManager: SecurityManager
@@ -154,7 +163,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     private val scope = CoroutineScope(Dispatchers.Main)
 
     private data class FolderImportTarget(
-        val uri: Uri,
+        val document: LocalDocument,
         val validation: SafFileHandler.FileValidationResult.Valid,
         val folder: String
     )
@@ -503,23 +512,64 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         }
     }
     
-    private fun handlePickFile(result: MethodChannel.Result) {
-        val currentActivity = activity
-        if (currentActivity == null) {
-            result.error("NO_ACTIVITY", "No activity available", null)
+    private fun launchPicker(
+        code: Int,
+        kind: LocalPicker,
+        result: MethodChannel.Result,
+        cancelled: Any? = null,
+        onSelected: suspend (LocalDocument) -> Any?
+    ) {
+        val host = activity
+        if (host == null || pendingPicker != null || pendingExport != null) {
+            result.error("PICKER_UNAVAILABLE", "Cannot start document picker", null)
             return
         }
-        
-        pendingResult = result
-        
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-        }
-        
-        // SECURITY: Mark that we're waiting for file picker
+        pendingPicker = PendingPicker(code, kind, result, cancelled, onSelected)
         isAwaitingActivityResult = true
-        currentActivity.startActivityForResult(intent, PICK_FILE_REQUEST)
+        try {
+            host.startActivityForResult(kind.intent(host), code)
+        } catch (_: RuntimeException) {
+            pendingPicker = null
+            isAwaitingActivityResult = false
+            result.error("PICKER_UNAVAILABLE", "Android's system document picker is unavailable.", null)
+        }
+    }
+
+    private fun MethodChannel.Result.rejectStorage() {
+        error(
+            "LOCAL_STORAGE_ONLY",
+            "Choose a file or folder under device storage or a mounted SD card. Cloud and unverified locations are blocked.",
+            null
+        )
+    }
+
+    // Dart can resubmit a URI independently of the picker, including after a volume was removed.
+    private fun localImport(
+        call: MethodCall,
+        result: MethodChannel.Result,
+        kind: LocalPicker = LocalPicker.FILE
+    ): LocalDocument? {
+        val raw = call.argument<String>("uri")
+        if (raw == null) {
+            result.error("INVALID_ARGUMENT", "URI required", null)
+            return null
+        }
+        val document = activity?.let { LocalDocument.fromGrant(it, Uri.parse(raw), kind) }
+        if (document == null) result.rejectStorage()
+        return document
+    }
+
+    private fun handlePickFile(result: MethodChannel.Result) {
+        launchPicker(PICK_FILE_REQUEST, LocalPicker.FILE, result) { document ->
+            withContext(Dispatchers.IO) {
+                mapOf(
+                    "uri" to document.uri.toString(),
+                    "name" to safFileHandler.getFileName(document),
+                    "mimeType" to safFileHandler.getMimeType(document),
+                    "size" to safFileHandler.getFileSize(document)
+                )
+            }
+        }
     }
 
     // Older releases persisted read access even though each import uses a fresh picker.
@@ -540,26 +590,17 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     }
 
     private fun handlePickFolder(result: MethodChannel.Result) {
-        val currentActivity = activity
-        if (currentActivity == null) {
-            result.error("NO_ACTIVITY", "No activity available", null)
-            return
+        launchPicker(PICK_FOLDER_REQUEST, LocalPicker.FOLDER, result) { folder ->
+            val ctx = activity ?: return@launchPicker null
+            withContext(Dispatchers.IO) {
+                val name = DocumentFile.fromTreeUri(ctx, folder.uri)?.name ?: "folder"
+                mapOf("uri" to folder.uri.toString(), "name" to name)
+            }
         }
-
-        pendingFolderResult = result
-
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-
-        isAwaitingActivityResult = true
-        currentActivity.startActivityForResult(intent, PICK_FOLDER_REQUEST)
     }
-    
+
     private fun handleImportFile(call: MethodCall, result: MethodChannel.Result) {
-        val uriString = call.argument<String>("uri")
-        if (uriString == null) {
-            result.error("INVALID_ARGUMENT", "URI required", null)
-            return
-        }
+        val document = localImport(call, result) ?: return
         val sessionId = call.argument<Number>("sessionId")?.toLong()
         
         // Check if vault is open before attempting import
@@ -578,25 +619,22 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             SecureLog.w("VaultPlugin", "Failed to cleanup stale imports: ${e.message}")
         }
         
-        SecureLog.d("VaultPlugin", "handleImportFile: uri=$uriString")
-        val uri = Uri.parse(uriString)
-        
         // Validate file
         SecureLog.d("VaultPlugin", "handleImportFile: validating file")
-        when (val validation = safFileHandler.validateFile(uri)) {
+        when (val validation = safFileHandler.validateFile(document)) {
             is SafFileHandler.FileValidationResult.Valid -> {
                 SecureLog.d("VaultPlugin", "handleImportFile: file valid, type=${validation.fileType}, name=${validation.name}, size=${validation.size}")
                 scope.launch {
                     // SECURITY: Use streaming for large files to avoid OOM
-                    val useStreaming = safFileHandler.shouldUseStreaming(uri, validation.mimeType)
+                    val useStreaming = safFileHandler.shouldUseStreaming(document, validation.mimeType)
                     SecureLog.d("VaultPlugin", "handleImportFile: useStreaming=$useStreaming (size=${validation.size})")
                     
                     if (useStreaming) {
                         // Stream large files chunk by chunk
-                        handleImportFileStreaming(uri, validation, sessionId, result)
+                        handleImportFileStreaming(document, validation, sessionId, result)
                     } else {
                         // Small files: read into memory (existing path)
-                        handleImportFileSmall(uri, validation, sessionId, result)
+                        handleImportFileSmall(document, validation, sessionId, result)
                     }
                 }
             }
@@ -616,13 +654,8 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     }
 
     private suspend fun handleImportFolder(call: MethodCall, result: MethodChannel.Result) {
-        val uriString = call.argument<String>("uri")
-        if (uriString == null) {
-            result.error("INVALID_ARGUMENT", "URI required", null)
-            return
-        }
+        val tree = localImport(call, result, LocalPicker.FOLDER) ?: return
         val sessionId = call.argument<Number>("sessionId")?.toLong()
-        SecureLog.d("VaultPlugin", "handleImportFolder: uri=$uriString, sessionId=$sessionId")
 
         if (!vaultBridge.isVaultOpen()) {
             SecureLog.e("VaultPlugin", "handleImportFolder: vault not open")
@@ -648,7 +681,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             SecureLog.w("VaultPlugin", "Failed to cleanup stale imports: ${e.message}")
         }
         
-        val root = DocumentFile.fromTreeUri(ctx, Uri.parse(uriString))
+        val root = DocumentFile.fromTreeUri(ctx, tree.uri)
         if (root == null) {
             SecureLog.e("VaultPlugin", "handleImportFolder: could not access folder")
             result.error("INVALID_FOLDER", "Could not access folder", null)
@@ -658,7 +691,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         val targets = mutableListOf<FolderImportTarget>()
         val skipped = try {
             withContext(Dispatchers.IO) {
-                collectFolderTargets(ctx.contentResolver, root, targets)
+                collectFolderTargets(ctx.contentResolver, tree, root, targets)
             }
         } catch (e: CancellationException) {
             throw e
@@ -691,7 +724,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
 
             for (target in targets) {
                 val validation = target.validation
-                val useStreaming = safFileHandler.shouldUseStreaming(target.uri, validation.mimeType)
+                val useStreaming = safFileHandler.shouldUseStreaming(target.document, validation.mimeType)
                 // FIXED: Use only the file name, folder mapping is handled separately by Dart
                 // Previously used fullName with folder path which caused file names like "Folder/file.txt"
                 val fileName = validation.name
@@ -700,7 +733,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                     var fileId: ByteArray? = null
                     var hadError = false
                     var streamingImportId: ByteArray? = null
-                    streamingImportHandler.importFileStreaming(target.uri, fileName)
+                    streamingImportHandler.importFileStreaming(target.document, fileName)
                         .catch { e ->
                             hadError = true
                             // Cleanup pending import on error
@@ -786,7 +819,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 } else {
                     var data: ByteArray? = null
                     try {
-                        data = withContext(Dispatchers.IO) { safFileHandler.readFileBytes(target.uri) }
+                        data = withContext(Dispatchers.IO) { safFileHandler.readFileBytes(target.document) }
                         if (data == null) {
                             result.error("READ_FAILED", "Could not read file", null)
                             return@launch
@@ -846,16 +879,16 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
 
     private suspend fun collectFolderTargets(
         resolver: ContentResolver,
+        tree: LocalDocument,
         root: DocumentFile,
         targets: MutableList<FolderImportTarget>
     ): Int {
-        data class Folder(val id: String, val path: String, val depth: Int)
-        val rootId = DocumentsContract.getTreeDocumentId(root.uri)
+        data class Folder(val document: LocalDocument, val path: String, val depth: Int)
         val rootName = root.name ?: "folder"
         require(rootName.toByteArray().size <= 4096)
         val folders = ArrayDeque<Folder>()
-        folders.add(Folder(rootId, rootName, 0))
-        val visited = mutableSetOf(rootId)
+        folders.add(Folder(tree, rootName, 0))
+        val visited = mutableSetOf(tree.id)
         val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
         var scanned = 0
         var skipped = 0
@@ -863,7 +896,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             currentCoroutineContext().ensureActive()
             check(vaultBridge.isVaultOpen())
             val folder = folders.removeFirst()
-            val children = DocumentsContract.buildChildDocumentsUriUsingTree(root.uri, folder.id)
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree.uri, folder.document.id)
             // Read the cursor incrementally so the budget also bounds a single large folder.
             val cursor = resolver.query(children, columns, null, null, null)
                 ?: throw IOException("Directory unavailable")
@@ -872,21 +905,22 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                     currentCoroutineContext().ensureActive()
                     require(++scanned <= 10_000)
                     val id = it.getString(0)
-                    if (id.isNullOrEmpty() || !visited.add(id)) {
+                    require(!id.isNullOrEmpty())
+                    if (!visited.add(id)) {
                         skipped++
                         continue
                     }
+                    val child = folder.document.child(id)
                     if (it.getString(2) == Document.MIME_TYPE_DIR) {
                         val name = it.getString(1) ?: "folder"
                         val path = "${folder.path}/$name"
                         require(folder.depth < 64 && path.toByteArray().size <= 4096)
-                        folders.add(Folder(id, path, folder.depth + 1))
+                        folders.add(Folder(child, path, folder.depth + 1))
                     } else {
-                        val uri = DocumentsContract.buildDocumentUriUsingTree(root.uri, id)
-                        val validation = safFileHandler.validateFile(uri)
+                        val validation = safFileHandler.validateFile(child)
                         if (validation is SafFileHandler.FileValidationResult.Valid) {
                             require(targets.size < 5000)
-                            targets.add(FolderImportTarget(uri, validation, folder.path))
+                            targets.add(FolderImportTarget(child, validation, folder.path))
                         } else {
                             skipped++
                         }
@@ -902,7 +936,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
      * SECURITY: Zeroizes plaintext after import
      */
     private suspend fun handleImportFileSmall(
-        uri: Uri,
+        document: LocalDocument,
         validation: SafFileHandler.FileValidationResult.Valid,
         sessionId: Long?,
         result: MethodChannel.Result
@@ -919,7 +953,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         )
         try {
             SecureLog.d("VaultPlugin", "handleImportFileSmall: reading file bytes")
-            data = withContext(Dispatchers.IO) { safFileHandler.readFileBytes(uri) }
+            data = withContext(Dispatchers.IO) { safFileHandler.readFileBytes(document) }
             if (data == null) {
                 SecureLog.e("VaultPlugin", "handleImportFileSmall: readFileBytes returned null")
                 emitImportProgress(
@@ -997,7 +1031,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
      * Supports files up to 50GB with resume capability
      */
     private suspend fun handleImportFileStreaming(
-        uri: Uri,
+        document: LocalDocument,
         validation: SafFileHandler.FileValidationResult.Valid,
         sessionId: Long?,
         result: MethodChannel.Result
@@ -1005,7 +1039,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         SecureLog.d("VaultPlugin", "handleImportFileStreaming: starting TRUE streaming import for ${validation.name}")
         
         scope.launch {
-            streamingImportHandler.importFileStreaming(uri)
+            streamingImportHandler.importFileStreaming(document)
                 .catch { e ->
                     SecureLog.e("VaultPlugin", "Streaming import error: ${e.message}", e)
                     result.error("IMPORT_FAILED", e.message, null)
@@ -1042,11 +1076,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
      * Handle streaming import from Flutter method call
      */
     private fun handleImportFileStreaming(call: MethodCall, result: MethodChannel.Result) {
-        val uriString = call.argument<String>("uri")
-        if (uriString == null) {
-            result.error("INVALID_ARGUMENT", "URI required", null)
-            return
-        }
+        val document = localImport(call, result) ?: return
         val sessionId = call.argument<Number>("sessionId")?.toLong()
         
         if (!vaultBridge.isVaultOpen()) {
@@ -1054,11 +1084,10 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             return
         }
         
-        val uri = Uri.parse(uriString)
-        when (val validation = safFileHandler.validateFile(uri)) {
+        when (val validation = safFileHandler.validateFile(document)) {
             is SafFileHandler.FileValidationResult.Valid -> {
                 scope.launch {
-                    handleImportFileStreaming(uri, validation, sessionId, result)
+                    handleImportFileStreaming(document, validation, sessionId, result)
                 }
             }
             is SafFileHandler.FileValidationResult.TooLarge -> {
@@ -1363,16 +1392,11 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     }
 
     private fun handleExportFile(call: MethodCall, result: MethodChannel.Result) {
-        val currentActivity = activity
-        if (currentActivity == null) {
-            result.error("NO_ACTIVITY", "No activity available", null)
-            return
-        }
         if (!securityManager.isEnvironmentSecure()) {
             result.error("ENV_BLOCKED", "Environment not supported", null)
             return
         }
-        
+
         val fileIdList = call.argument<List<Int>>("fileId")
         val suggestedName = call.argument<String>("suggestedName")
         
@@ -1384,20 +1408,11 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         val fileId = fileIdList.map { it.toByte() }.toByteArray()
         SecureLog.d("VaultPlugin", "handleExportFile: exporting file ${fileIdList.take(4)}..., name=$suggestedName")
         
-        pendingExportFileResult = result
-        pendingExportFileId = fileId
-        val mimeType = getMimeTypeFromName(suggestedName)
-
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = mimeType
-            putExtra(Intent.EXTRA_TITLE, suggestedName)
+        launchPicker(EXPORT_FILE_REQUEST, LocalPicker.EXPORT, result, false) { folder ->
+            exportFileToUri(fileId, folder, suggestedName)
         }
-        isAwaitingActivityResult = true
-        SecureLog.d("VaultPlugin", "handleExportFile: launching file picker")
-        currentActivity.startActivityForResult(intent, EXPORT_FILE_REQUEST)
     }
-    
+
     private fun getMimeTypeFromName(name: String): String {
         val extension = name.substringAfterLast('.', "").lowercase()
         return when (extension) {
@@ -1578,165 +1593,40 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     }
     
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        // SECURITY: Clear flag since activity result received
+        val picker = pendingPicker?.takeIf { it.code == requestCode } ?: return false
+        pendingPicker = null
         isAwaitingActivityResult = false
-        
-        if (requestCode == PICK_FILE_REQUEST) {
-            val result = pendingResult
-            pendingResult = null
-            
-            if (resultCode == Activity.RESULT_OK && data?.data != null) {
-                val uri = data.data!!
-                result?.success(mapOf(
-                    "uri" to uri.toString(),
-                    "name" to safFileHandler.getFileName(uri),
-                    "mimeType" to safFileHandler.getMimeType(uri),
-                    "size" to safFileHandler.getFileSize(uri)
-                ))
-            } else {
-                result?.success(null)
-            }
+        val uri = data?.data
+        if (resultCode != Activity.RESULT_OK || uri == null) {
+            picker.result.success(picker.cancelled)
             return true
         }
-        if (requestCode == PICK_FOLDER_REQUEST) {
-            val result = pendingFolderResult
-            pendingFolderResult = null
-
-            if (resultCode == Activity.RESULT_OK && data?.data != null) {
-                val uri = data.data!!
-                val ctx = activity
-                if (ctx == null) {
-                    result?.success(null)
-                    return true
-                }
-                val name = DocumentFile.fromTreeUri(ctx, uri)?.name ?: "folder"
-                result?.success(
-                    mapOf(
-                        "uri" to uri.toString(),
-                        "name" to name
-                    )
-                )
-            } else {
-                result?.success(null)
-            }
+        val document = activity?.let { LocalDocument.fromGrant(it, uri, picker.kind) }
+        if (document == null) {
+            picker.result.rejectStorage()
             return true
         }
-        if (requestCode == EXPORT_VAULT_REQUEST) {
-            val export = pendingExport ?: return true
-            pendingExport = null
-            val uri = data?.data
-            if (resultCode == Activity.RESULT_OK && uri != null) {
-                scope.launch { export.result.success(copyVaultToUri(uri, export)) }
-            } else {
-                export.result.success(false)
+        scope.launch {
+            val value = try {
+                picker.onSelected(document)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                picker.result.error("DOCUMENT_ERROR", "Cannot access the selected local document.", null)
+                return@launch
             }
-            return true
-        }
-
-        if (requestCode == IMPORT_VAULT_REQUEST) {
-            val result = pendingImportResult
-            pendingImportResult = null
-            
-            if (resultCode == Activity.RESULT_OK && data?.data != null) {
-                val uri = data.data!!
-                scope.launch {
-                    val success = copyUriToVault(uri)
-                    result?.success(success)
-                }
+            if (picker.kind == LocalPicker.EXPORT && value == false) {
+                picker.result.error("EXPORT_FAILED", "Could not save the export in this folder.", null)
             } else {
-                result?.success(false)
+                picker.result.success(value)
             }
-            return true
         }
-        
-        if (requestCode == IMPORT_VAULT_WITH_TITLE_REQUEST) {
-            val result = pendingImportVaultResult
-            val title = pendingImportTitle
-            pendingImportVaultResult = null
-            pendingImportTitle = null
-            
-            if (resultCode == Activity.RESULT_OK && data?.data != null && title != null) {
-                val uri = data.data!!
-                scope.launch {
-                    // Run I/O operations on IO dispatcher to avoid ANR
-                    val importResult = withContext(Dispatchers.IO) {
-                        importVaultWithTitleFromUri(uri, title)
-                    }
-                    if (importResult != null) {
-                        result?.success(importResult)
-                    } else {
-                        result?.success(null)
-                    }
-                }
-            } else {
-                result?.success(null)
-            }
-            return true
-        }
-        
-        if (requestCode == IMPORT_VAULT_FILE_REQUEST) {
-            val result = pendingImportVaultFileResult
-            pendingImportVaultFileResult = null
-            
-            if (resultCode == Activity.RESULT_OK && data?.data != null) {
-                val uri = data.data!!
-                scope.launch {
-                    // Run I/O operations on IO dispatcher to avoid ANR
-                    val importResult = withContext(Dispatchers.IO) {
-                        importVaultFileFromUri(uri)
-                    }
-                    if (importResult != null) {
-                        result?.success(importResult)
-                    } else {
-                        result?.success(null)
-                    }
-                }
-            } else {
-                result?.success(null)
-            }
-            return true
-        }
-
-        // 2-step import: Pick vault file only (returns URI string)
-        if (requestCode == PICK_VAULT_FILE_REQUEST) {
-            val result = pendingPickVaultFileResult
-            pendingPickVaultFileResult = null
-            
-            if (resultCode == Activity.RESULT_OK && data?.data != null) {
-                val uri = data.data!!
-                result?.success(uri.toString())
-            } else {
-                result?.success(null)
-            }
-            return true
-        }
-        
-        if (requestCode == EXPORT_FILE_REQUEST) {
-            SecureLog.d("VaultPlugin", "onActivityResult: EXPORT_FILE_REQUEST received, resultCode=$resultCode")
-            isAwaitingActivityResult = false
-            val result = pendingExportFileResult
-            val fileId = pendingExportFileId
-            pendingExportFileResult = null
-            pendingExportFileId = null
-            
-            if (resultCode == Activity.RESULT_OK && data?.data != null && fileId != null) {
-                val uri = data.data!!
-                scope.launch {
-                    val success = exportFileToUri(fileId, uri)
-                    SecureLog.d("VaultPlugin", "onActivityResult: export result=$success")
-                    result?.success(success)
-                }
-            } else {
-                SecureLog.d("VaultPlugin", "onActivityResult: export cancelled or no temp file")
-                result?.success(false)
-            }
-            return true
-        }
-        return false
+        return true
     }
-    
-    private suspend fun exportFileToUri(fileId: ByteArray, uri: Uri): Boolean {
+
+    private suspend fun exportFileToUri(fileId: ByteArray, folder: LocalDocument, name: String): Boolean {
         val ctx = activity ?: return false
+        var created: LocalDocument? = null
         var bytesWritten = 0L
         var totalBytes = 0L
         var lastPercent = -1
@@ -1768,7 +1658,9 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             reportProgress()
 
             withContext(Dispatchers.IO) {
-                val output = ctx.contentResolver.openOutputStream(uri)
+                val file = folder.createFile(ctx.contentResolver, getMimeTypeFromName(name), name)
+                created = file
+                val output = ctx.contentResolver.openOutputStream(file.uri)
                     ?: throw IllegalStateException("Could not open export destination")
                 output.use {
                     if (entry.chunkCount > 0) {
@@ -1803,7 +1695,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         } catch (e: Exception) {
             reportProgress(error = "Export failed")
             withContext(Dispatchers.IO) {
-                runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, uri) }
+                created?.let { runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, it.uri) } }
             }
             SecureLog.e("VaultPlugin", "exportFileToUri: export failed: ${e.javaClass.simpleName}")
             false
@@ -1815,14 +1707,14 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         return marker == "VAULTL2" || marker == "VAULTv1" || marker == "VAULTJ1"
     }
 
-    private suspend fun openImportDescriptor(uri: Uri): ParcelFileDescriptor {
+    private suspend fun openImportDescriptor(document: LocalDocument): ParcelFileDescriptor {
         val resolver = activity?.contentResolver ?: throw IOException("No activity available")
         return suspendCancellableCoroutine { continuation ->
             val signal = CancellationSignal()
             val descriptor = AtomicReference<ParcelFileDescriptor?>()
             val opener = CoroutineScope(Dispatchers.IO).launch {
                 try {
-                    val opened = resolver.openFileDescriptor(uri, "r", signal)
+                    val opened = resolver.openFileDescriptor(document.uri, "r", signal)
                         ?: throw IOException("Could not open selected document")
                     descriptor.set(opened)
                     if (continuation.isActive) {
@@ -1866,7 +1758,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     }
 
     private suspend fun copyUriToFileWithSpaceReserve(
-        uri: Uri,
+        document: LocalDocument,
         destination: File,
         reportedSize: Long,
         onProgress: suspend (Long, Long) -> Unit
@@ -1881,7 +1773,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 var copied = 0L
                 var lastPercent = -1
                 var lastProgressAt = System.currentTimeMillis()
-                val descriptor = openImportDescriptor(uri)
+                val descriptor = openImportDescriptor(document)
 
                 ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { source ->
                     FileOutputStream(destination, false).use { output ->
@@ -1947,10 +1839,10 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         }
     }
     
-    private suspend fun importVaultFileFromUri(uri: Uri): Map<String, Any>? {
+    private suspend fun importVaultFileFromUri(document: LocalDocument): Map<String, Any>? {
         val ctx = activity ?: return null
         val vaultEngine = VaultEngine.getInstance(ctx)
-        val totalBytes = safFileHandler.getFileSize(uri)
+        val totalBytes = safFileHandler.getFileSize(document)
         var bytesCopied = 0L
         
         SecureLog.d("VaultPlugin", "importVaultFileFromUri: starting, totalBytes=$totalBytes")
@@ -1973,7 +1865,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         
         return try {
             emitProgress(bytesCopied, totalBytes)
-            bytesCopied = copyUriToFileWithSpaceReserve(uri, tempFile, totalBytes) { copied, total ->
+            bytesCopied = copyUriToFileWithSpaceReserve(document, tempFile, totalBytes) { copied, total ->
                 emitProgress(copied, total)
             }
             
@@ -2018,10 +1910,10 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         }
     }
     
-    private suspend fun importVaultWithTitleFromUri(uri: Uri, title: String): Map<String, Any>? {
+    private suspend fun importVaultWithTitleFromUri(document: LocalDocument, title: String): Map<String, Any>? {
         val ctx = activity ?: return null
         val vaultEngine = VaultEngine.getInstance(ctx)
-        val totalBytes = safFileHandler.getFileSize(uri)
+        val totalBytes = safFileHandler.getFileSize(document)
         var bytesCopied = 0L
         
         if (!securityManager.isEnvironmentSecure()) return null
@@ -2039,7 +1931,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         
         return try {
             emitProgress(bytesCopied, totalBytes)
-            bytesCopied = copyUriToFileWithSpaceReserve(uri, tempFile, totalBytes) { copied, total ->
+            bytesCopied = copyUriToFileWithSpaceReserve(document, tempFile, totalBytes) { copied, total ->
                 emitProgress(copied, total)
             }
             
@@ -2389,7 +2281,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     }
 
     private fun requestVaultExport(host: Activity, path: String, result: MethodChannel.Result) {
-        if (host !is FragmentActivity || pendingExport != null) {
+        if (host !is FragmentActivity || pendingExport != null || pendingPicker != null) {
             result.error("EXPORT_UNAVAILABLE", "Cannot start vault export", null)
             return
         }
@@ -2403,7 +2295,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             result.error("EXPORT_FAILED", "Could not verify vault", null)
             return
         }
-        val export = VaultExport(path, token, result)
+        val export = VaultExport(path, token)
         pendingExport = export
         fun cancel() {
             if (pendingExport !== export) return
@@ -2419,17 +2311,9 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                     host.isDestroyed || !engine.isVaultExportCurrent(path, token)) {
                     cancel()
                 } else {
-                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "application/octet-stream"
-                        putExtra(Intent.EXTRA_TITLE, "vault_export.dat")
-                    }
-                    isAwaitingActivityResult = true
-                    try {
-                        host.startActivityForResult(intent, EXPORT_VAULT_REQUEST)
-                    } catch (_: android.content.ActivityNotFoundException) {
-                        isAwaitingActivityResult = false
-                        cancel()
+                    pendingExport = null
+                    launchPicker(EXPORT_VAULT_REQUEST, LocalPicker.EXPORT, result, false) { folder ->
+                        copyVaultToUri(folder, export)
                     }
                 }
             }
@@ -2437,27 +2321,18 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     }
 
     private fun handleImportVault(result: MethodChannel.Result) {
-        val currentActivity = activity
-        if (currentActivity == null) {
-            result.error("NO_ACTIVITY", "No activity available", null)
-            return
-        }
         if (!securityManager.isEnvironmentSecure()) {
             result.error("ENV_BLOCKED", "Environment not supported", null)
             return
         }
-        pendingImportResult = result
-
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
+        launchPicker(IMPORT_VAULT_REQUEST, LocalPicker.FILE, result, false) { document ->
+            copyUriToVault(document)
         }
-        isAwaitingActivityResult = true
-        currentActivity.startActivityForResult(intent, IMPORT_VAULT_REQUEST)
     }
 
-    private suspend fun copyVaultToUri(uri: Uri, export: VaultExport): Boolean {
+    private suspend fun copyVaultToUri(folder: LocalDocument, export: VaultExport): Boolean {
         val ctx = activity ?: return false
+        var created: LocalDocument? = null
         val vaultEngine = VaultEngine.getInstance(ctx)
         val vaultPath = export.path
         val exportToken = export.token
@@ -2472,7 +2347,9 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             emitTransferProgress("export_vault", bytesCopied, totalBytes)
             val copied = withContext(Dispatchers.IO) {
                 FileInputStream(File(vaultPath)).use { input ->
-                    ctx.contentResolver.openOutputStream(uri)?.use { output ->
+                    val file = folder.createFile(ctx.contentResolver, "application/octet-stream", "vault_export.dat")
+                    created = file
+                    ctx.contentResolver.openOutputStream(file.uri)?.use { output ->
                         val buffer = ByteArray(64 * 1024)
                         var read = input.read(buffer)
                         while (read > 0) {
@@ -2503,7 +2380,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             }
             if (!valid) {
                 withContext(Dispatchers.IO) {
-                    runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, uri) }
+                    created?.let { runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, it.uri) } }
                 }
                 emitTransferProgress(
                     "export_vault",
@@ -2517,18 +2394,18 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             true
         } catch (e: Exception) {
             withContext(Dispatchers.IO) {
-                runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, uri) }
+                created?.let { runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, it.uri) } }
             }
             emitTransferProgress("export_vault", bytesCopied, totalBytes, error = "Export failed")
             false
         }
     }
 
-    private suspend fun copyUriToVault(uri: Uri): Boolean {
+    private suspend fun copyUriToVault(document: LocalDocument): Boolean {
         val ctx = activity ?: return false
         val vaultEngine = VaultEngine.getInstance(ctx)
         val vaultPath = vaultEngine.getVaultPath()
-        val totalBytes = safFileHandler.getFileSize(uri)
+        val totalBytes = safFileHandler.getFileSize(document)
         var bytesCopied = 0L
 
         if (!securityManager.isEnvironmentSecure()) return false
@@ -2540,7 +2417,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             // Close current vault before replacing
             vaultBridge.closeVault()
             emitTransferProgress("import_vault", bytesCopied, totalBytes)
-            bytesCopied = copyUriToFileWithSpaceReserve(uri, tempFile, totalBytes) { copied, total ->
+            bytesCopied = copyUriToFileWithSpaceReserve(document, tempFile, totalBytes) { copied, total ->
                 emitTransferProgress("import_vault", copied, total)
             }
 
@@ -2847,95 +2724,44 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             return
         }
 
-        val currentActivity = activity
-        if (currentActivity == null) {
-            result.error("NO_ACTIVITY", "No activity available", null)
-            return
+        launchPicker(IMPORT_VAULT_WITH_TITLE_REQUEST, LocalPicker.FILE, result) { document ->
+            withContext(Dispatchers.IO) { importVaultWithTitleFromUri(document, title) }
         }
-
-        // Store title for later use after file is selected
-        pendingImportTitle = title
-        pendingImportVaultResult = result
-
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-        }
-        currentActivity.startActivityForResult(intent, IMPORT_VAULT_WITH_TITLE_REQUEST)
     }
-
-    private var pendingImportTitle: String? = null
-    private var pendingImportVaultResult: MethodChannel.Result? = null
-    private val IMPORT_VAULT_WITH_TITLE_REQUEST = 1006
-    private val IMPORT_VAULT_FILE_REQUEST = 1007
-    private var pendingImportVaultFileResult: MethodChannel.Result? = null
-    private val PICK_VAULT_FILE_REQUEST = 1008
-    private var pendingPickVaultFileResult: MethodChannel.Result? = null
 
     private fun handleImportVaultFile(result: MethodChannel.Result) {
         if (!vaultRegistry.canAddVault()) {
             result.error("MAX_VAULTS", "Maximum 25 vaults allowed", null)
             return
         }
-
-        val currentActivity = activity
-        if (currentActivity == null) {
-            result.error("NO_ACTIVITY", "No activity available", null)
-            return
+        launchPicker(IMPORT_VAULT_FILE_REQUEST, LocalPicker.FILE, result) { document ->
+            withContext(Dispatchers.IO) { importVaultFileFromUri(document) }
         }
-
-        pendingImportVaultFileResult = result
-
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-        }
-        currentActivity.startActivityForResult(intent, IMPORT_VAULT_FILE_REQUEST)
     }
 
-    // 2-step import: Step 1 - Pick file only (returns URI string)
     private fun handlePickVaultFile(result: MethodChannel.Result) {
         if (!vaultRegistry.canAddVault()) {
             result.error("MAX_VAULTS", "Maximum 25 vaults allowed", null)
             return
         }
-
-        val currentActivity = activity
-        if (currentActivity == null) {
-            result.error("NO_ACTIVITY", "No activity available", null)
-            return
+        launchPicker(PICK_VAULT_FILE_REQUEST, LocalPicker.FILE, result) { document ->
+            document.uri.toString()
         }
-
-        pendingPickVaultFileResult = result
-        
-        // SECURITY: Mark that we're waiting for file picker
-        isAwaitingActivityResult = true
-
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-        }
-        currentActivity.startActivityForResult(intent, PICK_VAULT_FILE_REQUEST)
     }
 
     // 2-step import: Step 2 - Import from URI (with progress)
     private fun handleImportVaultFromUri(call: MethodCall, result: MethodChannel.Result) {
-        val uriString = call.argument<String>("uri")
-        if (uriString == null) {
-            result.error("INVALID_ARGUMENT", "uri required", null)
-            return
-        }
+        val document = localImport(call, result) ?: return
 
         if (!vaultRegistry.canAddVault()) {
             result.error("MAX_VAULTS", "Maximum 25 vaults allowed", null)
             return
         }
 
-        val uri = Uri.parse(uriString)
         scope.launch {
             // Run I/O operations on IO dispatcher to avoid ANR
             val importResult = withContext(Dispatchers.IO) {
-                importVaultFileFromUri(uri)
+                importVaultFileFromUri(document)
             }
             if (importResult != null) {
                 result.success(importResult)

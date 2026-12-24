@@ -31,6 +31,12 @@ add_library(vault_engine SHARED
     vault_streaming_jni.c
 )
 
+# Support 4 KB and 16 KB Android page sizes with NDK r25.
+target_link_options(vault_engine PRIVATE
+    "-Wl,-z,max-page-size=16384"
+    "-Wl,-z,common-page-size=16384"
+)
+
 # Link libraries
 target_link_libraries(vault_engine
     -Wl,--whole-archive
