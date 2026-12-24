@@ -71,7 +71,8 @@ int vault_import_file(const uint8_t *data, size_t len, uint8_t type,
     LOGE("vault_import_file: vault not open");
     return VAULT_ERR_NOT_OPEN;
   }
-  if (!data || len == 0 || !name || !file_id_out) {
+  if (!data || len == 0 || !name || !file_id_out ||
+      !vault_metadata_lengths_valid(strlen(name), mime ? strlen(mime) : 0)) {
     LOGE("vault_import_file: invalid params");
     return VAULT_ERR_INVALID_PARAM;
   }
@@ -354,7 +355,7 @@ int vault_rename_file(const uint8_t file_id[VAULT_ID_LEN],
     return VAULT_ERR_INVALID_PARAM;
 
   size_t name_len = strlen(new_name);
-  if (name_len == 0 || name_len > 4096)
+  if (name_len == 0 || name_len > VAULT_MAX_NAME_BYTES)
     return VAULT_ERR_INVALID_PARAM;
   const int new_is_system = is_allowed_system_name(new_name);
   if (strncmp(new_name, "__", 2) == 0 && !new_is_system) {

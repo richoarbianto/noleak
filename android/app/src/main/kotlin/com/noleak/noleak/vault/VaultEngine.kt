@@ -382,13 +382,13 @@ class VaultEngine private constructor(private val context: Context) {
             )
         }
         return Result.success(
-            longArrayOf(vaultMutationVersion, source.length(), source.lastModified())
+            longArrayOf(vaultMutationVersion, source.length(), source.lastModified(), sessionGeneration.get())
         )
     }
 
     @Synchronized
     fun isVaultExportCurrent(path: String, token: LongArray): Boolean {
-        if (token.size != 3) return false
+        if (token.size != 4 || token[3] != sessionGeneration.get()) return false
         val source = File(path)
         val info = nativeInspectKdfInfo(path)
         return source.isFile && info != null && info.size >= 7 && info[6] == 0L &&

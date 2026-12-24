@@ -78,6 +78,9 @@ typedef struct {
 #define VAULT_JOURNAL_SLOT_COUNT 2
 #define VAULT_INDEX_PAD_FLAG 0x80000000u
 #define VAULT_INDEX_COUNT_MASK 0x7FFFFFFFu
+#define VAULT_MAX_INDEX_BYTES (100u * 1024 * 1024)
+#define VAULT_MAX_ENTRIES 1000000u
+#define INDEX_CHUNK_BYTES (sizeof(uint64_t) + sizeof(uint32_t) + VAULT_NONCE_LEN)
 #define VAULT_CONTAINER_V1 1u
 #define VAULT_CONTAINER_LOG 2u
 #define VAULT_CONTAINER_LOG_LEGACY 3u
@@ -699,7 +702,7 @@ static int ensure_capacity(uint8_t **buffer, size_t *capacity, size_t needed) {
 // Compute plaintext index size (without encryption overhead)
 static int calculate_index_plaintext_size(const vault_entry_t *entries,
                                           uint32_t count, size_t *size_out) {
-  if (!size_out)
+  if (!size_out || count > VAULT_MAX_ENTRIES)
     return VAULT_ERR_INVALID_PARAM;
 
   size_t total = sizeof(uint32_t); // entry_count
@@ -708,6 +711,8 @@ static int calculate_index_plaintext_size(const vault_entry_t *entries,
     const vault_entry_t *entry = &entries[i];
     size_t name_len = entry->name ? strlen(entry->name) : 0;
     size_t mime_len = entry->mime ? strlen(entry->mime) : 0;
+    if (!vault_metadata_lengths_valid(name_len, mime_len))
+      return VAULT_ERR_INVALID_PARAM;
 
     total += VAULT_ID_LEN;     // file_id
     total += 1;                // type
@@ -724,12 +729,15 @@ static int calculate_index_plaintext_size(const vault_entry_t *entries,
 
     if (entry->chunk_count > 0) {
       // Chunked format: chunk data follows
-      total += entry->chunk_count *
-               (sizeof(uint64_t) + sizeof(uint32_t) + VAULT_NONCE_LEN);
+      if (entry->chunk_count > VAULT_MAX_INDEX_BYTES / INDEX_CHUNK_BYTES)
+        return VAULT_ERR_INVALID_PARAM;
+      total += entry->chunk_count * INDEX_CHUNK_BYTES;
     } else {
       // Non-chunked format: offset/length follows
       total += sizeof(uint64_t) * 2; // data_offset + data_length
     }
+    if (total > VAULT_MAX_INDEX_BYTES)
+      return VAULT_ERR_INVALID_PARAM;
   }
 
   *size_out = total;
@@ -840,7 +848,11 @@ static int deserialize_index(const uint8_t *data, size_t len,
   uint32_t count = count_field & VAULT_INDEX_COUNT_MASK;
   offset += sizeof(uint32_t);
 
-  if (count > 1000000) {
+  // Smallest record has empty strings, one wrapped key and two data offsets.
+  const size_t min_entry_bytes =
+      VAULT_ID_LEN + 1 + 4 * sizeof(uint64_t) + 3 * sizeof(uint16_t) +
+      VAULT_NONCE_LEN + VAULT_KEY_LEN + VAULT_TAG_LEN + sizeof(uint32_t);
+  if (count > VAULT_MAX_ENTRIES || count > (len - offset) / min_entry_bytes) {
     return VAULT_ERR_CORRUPTED;
   }
 
@@ -872,7 +884,7 @@ static int deserialize_index(const uint8_t *data, size_t len,
     offset += sizeof(uint16_t);
 
     if (name_len > 0) {
-      if (offset + name_len > len || name_len > 4096) {
+      if (offset + name_len > len || name_len > VAULT_MAX_NAME_BYTES) {
         free_entries_array(entries, i + 1);
         return VAULT_ERR_CORRUPTED;
       }
@@ -896,7 +908,7 @@ static int deserialize_index(const uint8_t *data, size_t len,
     offset += sizeof(uint16_t);
 
     if (mime_len > 0) {
-      if (offset + mime_len > len || mime_len > 512) {
+      if (offset + mime_len > len || mime_len > VAULT_MAX_MIME_BYTES) {
         free_entries_array(entries, i + 1);
         return VAULT_ERR_CORRUPTED;
       }
@@ -951,6 +963,10 @@ static int deserialize_index(const uint8_t *data, size_t len,
 
     if (entry->chunk_count > 0) {
       // Chunked format: read chunk data
+      if (entry->chunk_count > (len - offset) / INDEX_CHUNK_BYTES) {
+        free_entries_array(entries, i + 1);
+        return VAULT_ERR_CORRUPTED;
+      }
       entry->chunks = calloc(entry->chunk_count, sizeof(entry->chunks[0]));
       if (!entry->chunks) {
         free_entries_array(entries, i + 1);
@@ -958,11 +974,6 @@ static int deserialize_index(const uint8_t *data, size_t len,
       }
 
       for (uint32_t c = 0; c < entry->chunk_count; c++) {
-        if (offset + sizeof(uint64_t) + sizeof(uint32_t) + VAULT_NONCE_LEN >
-            len) {
-          free_entries_array(entries, i + 1);
-          return VAULT_ERR_CORRUPTED;
-        }
         memcpy(&entry->chunks[c].offset, data + offset, sizeof(uint64_t));
         offset += sizeof(uint64_t);
         memcpy(&entry->chunks[c].length, data + offset, sizeof(uint32_t));
@@ -1088,9 +1099,8 @@ cleanup:
 
 static int read_log_index(int fd, const vault_log_slot_t *slot,
                           const uint8_t index_key[VAULT_KEY_LEN]) {
-  if (!slot || slot->index_length > 100 * 1024 * 1024 +
-                                        VAULT_NONCE_LEN + sizeof(uint64_t) +
-                                        VAULT_TAG_LEN) {
+  if (!slot || slot->index_length > VAULT_MAX_INDEX_BYTES + VAULT_NONCE_LEN +
+                                        sizeof(uint64_t) + VAULT_TAG_LEN) {
     return VAULT_ERR_CORRUPTED;
   }
 
@@ -1912,7 +1922,7 @@ static int migrate_journal_to_v1(const char *path, size_t old_header_size,
     goto cleanup;
   }
   if (old_idx_ct_len < VAULT_TAG_LEN ||
-      old_idx_ct_len > 100 * 1024 * 1024) {
+      old_idx_ct_len > VAULT_MAX_INDEX_BYTES) {
     result = VAULT_ERR_CORRUPTED;
     goto cleanup;
   }
@@ -2286,7 +2296,7 @@ static int read_index(int fd, const uint8_t mk[VAULT_KEY_LEN]) {
   }
 
   if (ct_len < VAULT_TAG_LEN ||
-      ct_len > 100 * 1024 * 1024) { // Sanity check: max 100MB index
+      ct_len > VAULT_MAX_INDEX_BYTES) {
     return VAULT_ERR_CORRUPTED;
   }
 

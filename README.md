@@ -43,7 +43,7 @@ NoLeak has no cloud sync, remote account, server-side recovery, or passphrase re
 - Create and manage up to 25 independent vaults.
 - Assign a private title to each vault.
 - Change a vault passphrase after verifying the current one.
-- Export an encrypted vault container for backup and import it later.
+- Export an encrypted vault after verifying the passphrase and confirming a fresh biometric prompt. Restoring the portable backup still requires the passphrase.
 - Delete a vault with password verification, rate limiting, best-effort overwrite, and registry cleanup.
 - Show the encrypted container size for each vault on the dashboard.
 
@@ -107,6 +107,8 @@ prefix for the raw preview and does not create a plaintext temporary file.
 | --- | --- |
 | Vaults per installation | 25 |
 | Maximum imported file size | 50 GiB |
+| Stored file name and MIME type | 4,096 and 512 encoded bytes respectively |
+| Folder import | 5,000 files, 10,000 scanned children, 64 levels below the selected folder, 4,096 UTF-8 bytes per folder path |
 | Streaming import threshold | More than 10 MiB |
 | Whole-file in-memory viewer limit | 64 MiB |
 | Office preview output | 200,000 characters |
@@ -139,7 +141,7 @@ Implemented controls include:
 - lifecycle, idle, and session locking with native key cleanup;
 - Android `FLAG_SECURE` to reduce screenshots and screen recording;
 - overlay hiding on supported Android versions and rejection of obscured touch events;
-- fail-closed checks for root/Magisk artifacts, Frida/hooking, debuggers, tracing, ADB, emulators, bootloader state, install source, build tags, and signing certificate;
+- runtime checks for root/Magisk artifacts, hooking, debuggers, tracing, ADB, emulators, bootloader state, install source, build tags, and signing certificate. A passing check cannot establish that the device is unmodified;
 - release minification and debug-only logging wrappers intended to avoid sensitive production logs.
 
 Runtime tamper checks can produce device-specific compatibility failures and cannot make a compromised operating system trustworthy. They do not replace strong passphrases, current Android security updates, or safe device handling. Secure deletion on flash storage is best effort because wear leveling can retain physical copies outside application control.

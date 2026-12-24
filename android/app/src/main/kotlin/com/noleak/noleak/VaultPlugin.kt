@@ -14,6 +14,7 @@ import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
@@ -119,7 +120,8 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     private var activity: Activity? = null
     private var pendingResult: MethodChannel.Result? = null
     private var pendingFolderResult: MethodChannel.Result? = null
-    private var pendingExportResult: MethodChannel.Result? = null
+    private data class VaultExport(val path: String, val token: LongArray, val result: MethodChannel.Result)
+    private var pendingExport: VaultExport? = null
     private var pendingImportResult: MethodChannel.Result? = null
     private var pendingExportFileResult: MethodChannel.Result? = null
     private var pendingExportFileId: ByteArray? = null
@@ -195,8 +197,14 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         return true
     }
 
-    private fun reportAuthFailure(vaultId: String?, result: MethodChannel.Result) {
-        val remaining = passwordRateLimiter.recordFailure(vaultId)
+    private suspend fun reportAuthFailure(vaultId: String?, result: MethodChannel.Result) {
+        val remaining = withContext(Dispatchers.IO) {
+            passwordRateLimiter.recordFailure(vaultId)
+        }
+        if (remaining == null) {
+            result.error("STORAGE_ERROR", "Could not save authentication state", null)
+            return
+        }
         if (remaining == -1) {
             val seconds = secondsCeil(passwordRateLimiter.getRemainingLockoutMs(vaultId))
             result.error(
@@ -326,7 +334,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             "pickFile" -> handlePickFile(result)
             "pickFolder" -> handlePickFolder(result)
             "importFile" -> handleImportFile(call, result)
-            "importFolder" -> handleImportFolder(call, result)
+            "importFolder" -> scope.launch { handleImportFolder(call, result) }
             "importBytes" -> handleImportBytes(call, result)
             "importFileStreaming" -> handleImportFileStreaming(call, result)
             "listPendingImports" -> handleListPendingImports(result)
@@ -607,7 +615,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         }
     }
 
-    private fun handleImportFolder(call: MethodCall, result: MethodChannel.Result) {
+    private suspend fun handleImportFolder(call: MethodCall, result: MethodChannel.Result) {
         val uriString = call.argument<String>("uri")
         if (uriString == null) {
             result.error("INVALID_ARGUMENT", "URI required", null)
@@ -647,12 +655,17 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             return
         }
 
-        val rootName = root.name ?: "folder"
-        SecureLog.d("VaultPlugin", "handleImportFolder: rootName=$rootName")
         val targets = mutableListOf<FolderImportTarget>()
-        var skipped = 0
-        collectFolderTargets(root, rootName, targets) { skipped++ }
-        SecureLog.d("VaultPlugin", "handleImportFolder: collected ${targets.size} targets, skipped=$skipped")
+        val skipped = try {
+            withContext(Dispatchers.IO) {
+                collectFolderTargets(ctx.contentResolver, root, targets)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            result.error("INVALID_FOLDER", "Cannot read folder or folder exceeds import limits", null)
+            return
+        }
 
         if (targets.isEmpty()) {
             SecureLog.e("VaultPlugin", "handleImportFolder: folder is empty")
@@ -831,48 +844,59 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         }
     }
 
-    private fun collectFolderTargets(
+    private suspend fun collectFolderTargets(
+        resolver: ContentResolver,
         root: DocumentFile,
-        basePath: String,
-        targets: MutableList<FolderImportTarget>,
-        onSkip: () -> Unit
-    ) {
-        // Limit to prevent OOM from too many file metadata
-        val maxFiles = 5000
-        SecureLog.d("VaultPlugin", "collectFolderTargets: basePath=$basePath, root=${root.name}")
-        
-        for (child in root.listFiles()) {
-            if (targets.size >= maxFiles) {
-                SecureLog.w("VaultPlugin", "Folder import limited to $maxFiles files")
-                return
-            }
-            
-            val name = child.name ?: continue
-            if (child.isDirectory) {
-                val nextPath = if (basePath.isEmpty()) name else "$basePath/$name"
-                SecureLog.d("VaultPlugin", "collectFolderTargets: entering directory $name, nextPath=$nextPath")
-                collectFolderTargets(child, nextPath, targets, onSkip)
-            } else if (child.isFile) {
-                when (val validation = safFileHandler.validateFile(child.uri)) {
-                    is SafFileHandler.FileValidationResult.Valid -> {
-                        SecureLog.d("VaultPlugin", "collectFolderTargets: adding file ${validation.name}, folder=$basePath")
-                        targets.add(
-                            FolderImportTarget(
-                                uri = child.uri,
-                                validation = validation,
-                                folder = basePath
-                            )
-                        )
+        targets: MutableList<FolderImportTarget>
+    ): Int {
+        data class Folder(val id: String, val path: String, val depth: Int)
+        val rootId = DocumentsContract.getTreeDocumentId(root.uri)
+        val rootName = root.name ?: "folder"
+        require(rootName.toByteArray().size <= 4096)
+        val folders = ArrayDeque<Folder>()
+        folders.add(Folder(rootId, rootName, 0))
+        val visited = mutableSetOf(rootId)
+        val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
+        var scanned = 0
+        var skipped = 0
+        while (folders.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
+            check(vaultBridge.isVaultOpen())
+            val folder = folders.removeFirst()
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(root.uri, folder.id)
+            // Read the cursor incrementally so the budget also bounds a single large folder.
+            val cursor = resolver.query(children, columns, null, null, null)
+                ?: throw IOException("Directory unavailable")
+            cursor.use {
+                while (it.moveToNext()) {
+                    currentCoroutineContext().ensureActive()
+                    require(++scanned <= 10_000)
+                    val id = it.getString(0)
+                    if (id.isNullOrEmpty() || !visited.add(id)) {
+                        skipped++
+                        continue
                     }
-                    else -> {
-                        SecureLog.d("VaultPlugin", "collectFolderTargets: skipping file $name (validation failed)")
-                        onSkip()
+                    if (it.getString(2) == Document.MIME_TYPE_DIR) {
+                        val name = it.getString(1) ?: "folder"
+                        val path = "${folder.path}/$name"
+                        require(folder.depth < 64 && path.toByteArray().size <= 4096)
+                        folders.add(Folder(id, path, folder.depth + 1))
+                    } else {
+                        val uri = DocumentsContract.buildDocumentUriUsingTree(root.uri, id)
+                        val validation = safFileHandler.validateFile(uri)
+                        if (validation is SafFileHandler.FileValidationResult.Valid) {
+                            require(targets.size < 5000)
+                            targets.add(FolderImportTarget(uri, validation, folder.path))
+                        } else {
+                            skipped++
+                        }
                     }
                 }
             }
         }
+        return skipped
     }
-    
+
     /**
      * Import small files (<10MB) by reading entirely into memory
      * SECURITY: Zeroizes plaintext after import
@@ -1598,21 +1622,17 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             return true
         }
         if (requestCode == EXPORT_VAULT_REQUEST) {
-            val result = pendingExportResult
-            pendingExportResult = null
-            
-            if (resultCode == Activity.RESULT_OK && data?.data != null) {
-                val uri = data.data!!
-                scope.launch {
-                    val success = copyVaultToUri(uri)
-                    result?.success(success)
-                }
+            val export = pendingExport ?: return true
+            pendingExport = null
+            val uri = data?.data
+            if (resultCode == Activity.RESULT_OK && uri != null) {
+                scope.launch { export.result.success(copyVaultToUri(uri, export)) }
             } else {
-                result?.success(false)
+                export.result.success(false)
             }
             return true
         }
-        
+
         if (requestCode == IMPORT_VAULT_REQUEST) {
             val result = pendingImportResult
             pendingImportResult = null
@@ -2365,22 +2385,55 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             result.error("NO_VAULT", "No vault to export (path: $vaultPath)", null)
             return
         }
-        vaultExportError(vaultPath)?.let { (code, message) ->
+        requestVaultExport(currentActivity, vaultPath, result)
+    }
+
+    private fun requestVaultExport(host: Activity, path: String, result: MethodChannel.Result) {
+        if (host !is FragmentActivity || pendingExport != null) {
+            result.error("EXPORT_UNAVAILABLE", "Cannot start vault export", null)
+            return
+        }
+        vaultExportError(path)?.let { (code, message) ->
             result.error(code, message, null)
             return
         }
-        
-        // Store path for use in copyVaultToUri
-        pendingExportVaultPath = vaultPath
-        pendingExportResult = result
-
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "application/octet-stream"
-            putExtra(Intent.EXTRA_TITLE, "vault_export.dat")
+        val engine = VaultEngine.getInstance(host)
+        val token = engine.beginVaultExport(path).getOrNull()
+        if (token == null) {
+            result.error("EXPORT_FAILED", "Could not verify vault", null)
+            return
         }
-        isAwaitingActivityResult = true
-        currentActivity.startActivityForResult(intent, EXPORT_VAULT_REQUEST)
+        val export = VaultExport(path, token, result)
+        pendingExport = export
+        fun cancel() {
+            if (pendingExport !== export) return
+            pendingExport = null
+            result.success(false)
+        }
+        secureKeyManager.authenticateWithBiometric(
+            activity = host,
+            forExport = true,
+            onError = { cancel() },
+            onSuccess = {
+                if (pendingExport !== export || activity !== host || host.isFinishing ||
+                    host.isDestroyed || !engine.isVaultExportCurrent(path, token)) {
+                    cancel()
+                } else {
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "application/octet-stream"
+                        putExtra(Intent.EXTRA_TITLE, "vault_export.dat")
+                    }
+                    isAwaitingActivityResult = true
+                    try {
+                        host.startActivityForResult(intent, EXPORT_VAULT_REQUEST)
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        isAwaitingActivityResult = false
+                        cancel()
+                    }
+                }
+            }
+        )
     }
 
     private fun handleImportVault(result: MethodChannel.Result) {
@@ -2403,15 +2456,14 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         currentActivity.startActivityForResult(intent, IMPORT_VAULT_REQUEST)
     }
 
-    private suspend fun copyVaultToUri(uri: Uri): Boolean {
+    private suspend fun copyVaultToUri(uri: Uri, export: VaultExport): Boolean {
         val ctx = activity ?: return false
-        // Use pendingExportVaultPath if set (multi-vault), otherwise default vault
         val vaultEngine = VaultEngine.getInstance(ctx)
-        val vaultPath = pendingExportVaultPath ?: vaultEngine.getVaultPath()
-        pendingExportVaultPath = null
-        val exportToken = withContext(Dispatchers.IO) {
-            vaultEngine.beginVaultExport(vaultPath).getOrNull()
-        } ?: return false
+        val vaultPath = export.path
+        val exportToken = export.token
+        if (!withContext(Dispatchers.IO) { vaultEngine.isVaultExportCurrent(vaultPath, exportToken) }) {
+            return false
+        }
         val totalBytes = exportToken[1]
         var bytesCopied = 0L
         var lastPercent = -1
@@ -3209,23 +3261,8 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             result.error("ENV_BLOCKED", "Environment not supported", null)
             return
         }
-        vaultExportError(vaultPath)?.let { (code, message) ->
-            result.error(code, message, null)
-            return
-        }
-
-        pendingExportVaultPath = vaultPath
-        pendingExportResult = result
-
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "application/octet-stream"
-            putExtra(Intent.EXTRA_TITLE, "vault_export.dat")
-        }
-        currentActivity.startActivityForResult(intent, EXPORT_VAULT_REQUEST)
+        requestVaultExport(currentActivity, vaultPath, result)
     }
-
-    private var pendingExportVaultPath: String? = null
 }
 
 private class BoundedPreviewOutputStream(private val maxSize: Int) : ByteArrayOutputStream() {

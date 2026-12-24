@@ -155,6 +155,7 @@ class SecureKeyManager(private val context: Context) {
      */
     fun authenticateWithBiometric(
         activity: FragmentActivity,
+        forExport: Boolean = false,
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
@@ -184,8 +185,8 @@ class SecureKeyManager(private val context: Context) {
         val biometricPrompt = BiometricPrompt(activity, executor, callback)
         
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock Vault")
-            .setSubtitle("Authenticate to access your vault")
+            .setTitle(if (forExport) "Export Vault" else "Unlock Vault")
+            .setSubtitle(if (forExport) "Confirm encrypted backup" else "Authenticate to access your vault")
             .setAllowedAuthenticators(
                 BiometricManager.Authenticators.BIOMETRIC_STRONG
             )

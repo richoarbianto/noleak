@@ -303,7 +303,7 @@ static int load_state(const uint8_t import_id[VAULT_ID_LEN],
     state->source_uri[len] = '\0';
   }
 
-  if (read(fd, &len, sizeof(len)) != sizeof(len)) {
+  if (read(fd, &len, sizeof(len)) != sizeof(len) || len > VAULT_MAX_NAME_BYTES) {
     streaming_free_state(state);
     close(fd);
     return STREAMING_ERR_IO;
@@ -318,7 +318,7 @@ static int load_state(const uint8_t import_id[VAULT_ID_LEN],
     state->file_name[len] = '\0';
   }
 
-  if (read(fd, &len, sizeof(len)) != sizeof(len)) {
+  if (read(fd, &len, sizeof(len)) != sizeof(len) || len > VAULT_MAX_MIME_BYTES) {
     streaming_free_state(state);
     close(fd);
     return STREAMING_ERR_IO;
@@ -492,7 +492,8 @@ int streaming_start(const char *source_uri,
   if (!g_vault.is_open)
     return STREAMING_ERR_VAULT_NOT_OPEN;
   if (!source_uri || !source_hash || !name || !import_id_out ||
-      !resume_from_chunk_out) {
+      !resume_from_chunk_out ||
+      !vault_metadata_lengths_valid(strlen(name), mime ? strlen(mime) : 0)) {
     return STREAMING_ERR_INVALID_PARAM;
   }
   if (file_size == 0)

@@ -699,7 +699,7 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'Enter your vault password to confirm export:',
+                'Enter your password, then confirm with biometrics to export.',
                 style: TextStyle(color: CyberpunkTheme.textSecondary),
               ),
               const SizedBox(height: 16),

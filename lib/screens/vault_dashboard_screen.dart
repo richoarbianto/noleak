@@ -463,7 +463,8 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
 
   Future<void> _exportVault(VaultInfo vault) async {
     final password =
-        await _askPassword('Export Vault', 'Enter password to export vault:');
+        await _askPassword('Export Vault',
+            'Enter your password, then confirm with biometrics to export.');
     if (password == null) return;
 
     try {

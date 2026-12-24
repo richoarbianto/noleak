@@ -107,15 +107,15 @@ class PasswordRateLimiter private constructor(context: Context) {
     
     /**
      * Record a failed password attempt
-     * @return remaining attempts before lockout, or -1 if now locked
+     * @return remaining attempts, -1 if now locked, or null if persistence failed
      */
     @Synchronized
-    fun recordFailure(vaultId: String? = null): Int {
+    fun recordFailure(vaultId: String? = null): Int? {
         val failedAttempts = prefs.getInt(key(vaultId, KEY_FAILED_ATTEMPTS), 0) + 1
         val nowWall = System.currentTimeMillis()
         val nowElapsed = SystemClock.elapsedRealtime()
 
-        prefs.edit().apply {
+        val stored = prefs.edit().apply {
             putInt(key(vaultId, KEY_FAILED_ATTEMPTS), failedAttempts)
             putLong(key(vaultId, KEY_LAST_ATTEMPT_WALL), nowWall)
             putLong(key(vaultId, KEY_LAST_ATTEMPT_ELAPSED), nowElapsed)
@@ -129,10 +129,9 @@ class PasswordRateLimiter private constructor(context: Context) {
             } else {
                 SecureLog.security("RateLimiter", "Failed attempt $failedAttempts/$MAX_ATTEMPTS")
             }
-            
-            apply()
-        }
-        
+        }.commit()
+        if (!stored) return null
+
         return if (failedAttempts >= MAX_ATTEMPTS) -1 else MAX_ATTEMPTS - failedAttempts
     }
     

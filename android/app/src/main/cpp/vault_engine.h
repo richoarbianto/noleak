@@ -23,6 +23,14 @@ extern "C" {
 #define VAULT_MAGIC_LEN 8
 #define VAULT_VERSION 1
 
+// Metadata lengths are measured in the encoded bytes stored in the index.
+#define VAULT_MAX_NAME_BYTES 4096
+#define VAULT_MAX_MIME_BYTES 512
+
+static inline int vault_metadata_lengths_valid(size_t name_len, size_t mime_len) {
+  return name_len <= VAULT_MAX_NAME_BYTES && mime_len <= VAULT_MAX_MIME_BYTES;
+}
+
 #define VAULT_KEY_LEN 32
 #define VAULT_SALT_LEN 16
 #define VAULT_NONCE_LEN 24
