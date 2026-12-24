@@ -30,6 +30,40 @@ void main() {
     SecurePassphrase.disposeController(controller);
   });
 
+  test('only explicit biometric upgrade approval resends the passphrase',
+      () async {
+    const channel = MethodChannel('com.noleak.vault');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    for (final answer in <Object>[true, false, 'single-use', 'cancel']) {
+      final bytes = Uint8List.fromList([1, 2, 3]);
+      var upgrades = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'authenticateVaultUnlock') {
+          expect(call.arguments, isNull);
+          if (answer == 'cancel') throw PlatformException(code: 'CANCELLED');
+          return answer;
+        }
+        expect(call.method, 'upgradeVaultKdf');
+        expect(call.arguments, {
+          'id': 'single-use',
+          'password': [1, 2, 3]
+        });
+        upgrades++;
+        return true;
+      });
+      final result = VaultChannel.authenticateVaultUnlock(bytes);
+      if (answer == 'cancel') {
+        await expectLater(result, throwsA(isA<PlatformException>()));
+      } else {
+        expect(await result, answer != false);
+      }
+      expect(upgrades, answer == 'single-use' ? 1 : 0);
+      expect(bytes, [0, 0, 0]);
+    }
+  });
+
   test('passphrases use canonical UTF-8 bytes on MethodChannel', () async {
     const channel = MethodChannel('com.noleak.vault');
     MethodCall? received;

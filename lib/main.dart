@@ -403,7 +403,9 @@ class _UnlockVaultScreenMultiState extends State<UnlockVaultScreenMulti> {
   }
 
   Future<void> _unlock() async {
-    if (SecurePassphrase.controllerIsEmpty(_passphraseController)) return;
+    if (_isLoading || SecurePassphrase.controllerIsEmpty(_passphraseController)) {
+      return;
+    }
     if (!SecurePassphrase.controllerWithinLimit(_passphraseController)) {
       setState(() => _error =
           'Passphrase exceeds ${SecurePassphrase.maxBytes} UTF-8 bytes');
@@ -430,18 +432,20 @@ class _UnlockVaultScreenMultiState extends State<UnlockVaultScreenMulti> {
         password: passphrase,
       );
       vaultOpened = true;
+      if (!mounted) return;
       SecureLogger.d('UnlockVault', 'Vault opened successfully');
 
       // Biometric is ALWAYS required for vault unlock
       SecureLogger.d('UnlockVault', 'Requesting biometric auth');
       final biometricSuccess =
-          await VaultChannel.authenticateBiometric(throwOnError: true);
+          await VaultChannel.authenticateVaultUnlock(passphrase);
       SecureLogger.d('UnlockVault', 'Biometric result: $biometricSuccess');
 
       if (!biometricSuccess) {
         throw Exception('Biometric authentication required');
       }
 
+      if (!mounted) return;
       SecureLogger.d('UnlockVault', 'Calling unlockVaultById...');
       await widget.stateManager.unlockVaultById(widget.vaultId);
       unlockCompleted = true;
@@ -449,6 +453,7 @@ class _UnlockVaultScreenMultiState extends State<UnlockVaultScreenMulti> {
           'UnlockVault', 'State is now: ${widget.stateManager.state}');
     } catch (e) {
       SecureLogger.e('UnlockVault', 'Unlock failed', e);
+      if (!mounted) return;
       SecurePassphrase.clearController(_passphraseController);
       setState(() {
         if (e is PlatformException) {
@@ -483,7 +488,7 @@ class _UnlockVaultScreenMultiState extends State<UnlockVaultScreenMulti> {
         elevation: 0,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: CyberpunkTheme.neonGreen),
-          onPressed: widget.onBack,
+          onPressed: _isLoading ? null : widget.onBack,
         ),
         title: const Text(
           'UNLOCK VAULT',

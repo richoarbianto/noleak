@@ -465,7 +465,7 @@ class _KdfProfilePanel extends StatelessWidget {
                 _KdfMetric(
                   width: width,
                   label: 'Memory cost',
-                  value: _value('memoryMiB', suffix: ' MB'),
+                  value: _value('memoryMiB', suffix: ' MiB'),
                 ),
                 _KdfMetric(
                   width: width,
@@ -484,8 +484,9 @@ class _KdfProfilePanel extends StatelessWidget {
         const SizedBox(height: 12),
         Text(
           'Higher memory cost makes each passphrase guess more expensive. NoLeak '
-          'selects a device-appropriate profile when a vault is created, stores '
-          'those values with the vault, and uses them unchanged on every unlock.',
+          'selects a profile for this device. When creating or unlocking a '
+          'vault, you may be offered stronger settings. Upgrading is optional '
+          'and keeps your password and files unchanged.',
           style: _Styles.bodySmall,
         ),
       ],

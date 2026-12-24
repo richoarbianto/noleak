@@ -67,38 +67,6 @@ void vault_get_kdf_params(size_t *mem_out, uint32_t *iter_out,
     *parallel_out = g_kdf_parallel;
 }
 
-int vault_kdf_derive(const uint8_t *passphrase, size_t pass_len,
-                     const uint8_t salt[VAULT_SALT_LEN],
-                     uint8_t key_out[VAULT_KEY_LEN]) {
-  if (!passphrase || pass_len == 0 || !salt || !key_out) {
-    return VAULT_ERR_INVALID_PARAM;
-  }
-
-  while (1) {
-    int result = crypto_pwhash(
-        key_out, VAULT_KEY_LEN, (const char *)passphrase, pass_len, salt,
-        g_kdf_iter, g_kdf_mem, crypto_pwhash_ALG_ARGON2ID13);
-    if (result == 0) {
-      LOGI("KDF derived key (mem=%zuMB, iter=%u)",
-           g_kdf_mem / (1024 * 1024), g_kdf_iter);
-      return VAULT_OK;
-    }
-
-    sodium_memzero(key_out, VAULT_KEY_LEN);
-    if (g_kdf_mem == VAULT_KDF_MEM_HIGH) {
-      apply_kdf_profile(KDF_PROFILE_MEDIUM);
-    } else if (g_kdf_mem == VAULT_KDF_MEM_MEDIUM) {
-      apply_kdf_profile(KDF_PROFILE_LOW);
-    } else {
-      LOGE("Argon2id KDF failed (OOM with %zu MB)",
-           g_kdf_mem / (1024 * 1024));
-      return VAULT_ERR_MEMORY;
-    }
-    LOGI("KDF allocation failed; retrying create with %zu MB",
-         g_kdf_mem / (1024 * 1024));
-  }
-}
-
 /**
  * Derive key with explicit KDF parameters (used for opening existing vaults)
  * IMPORTANT: Use params stored in vault header, not global adaptive params

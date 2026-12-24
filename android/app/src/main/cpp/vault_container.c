@@ -1312,6 +1312,26 @@ int vault_valid_new_passphrase(const uint8_t *pass, size_t len) {
 }
 
 int vault_create(const char *path, const uint8_t *passphrase, size_t pass_len) {
+  size_t memory;
+  uint32_t iterations;
+  vault_get_kdf_params(&memory, &iterations, NULL);
+  return vault_create_profile(path, passphrase, pass_len, (uint32_t)memory,
+                              iterations);
+}
+
+static int selectable_profile(uint32_t memory, uint32_t iterations) {
+  return (memory == VAULT_KDF_MEM_LOW || memory == VAULT_KDF_MEM_MEDIUM ||
+          memory == VAULT_KDF_MEM_HIGH) &&
+         (iterations == 3 || iterations == 4);
+}
+
+int vault_create_profile(const char *path, const uint8_t *passphrase,
+                         size_t pass_len, uint32_t memory, uint32_t iterations) {
+  size_t baseline;
+  vault_get_kdf_params(&baseline, NULL, NULL);
+  // A profile selected on another memory snapshot must be reconfirmed.
+  if (memory != baseline || !selectable_profile(memory, iterations))
+    return VAULT_ERR_INVALID_PARAM;
   if (!path || !passphrase)
     return VAULT_ERR_INVALID_PARAM;
 
@@ -1362,7 +1382,8 @@ int vault_create(const char *path, const uint8_t *passphrase, size_t pass_len) {
   vault_random_bytes(master_key, sizeof(master_key));
   vault_generate_id(vault_id);
 
-  result = vault_kdf_derive(passphrase, pass_len, salt, kek);
+  result = vault_kdf_derive_with_params(passphrase, pass_len, salt, memory,
+                                        iterations, kek);
   if (result != VAULT_OK)
     goto cleanup;
 
@@ -1374,11 +1395,9 @@ int vault_create(const char *path, const uint8_t *passphrase, size_t pass_len) {
   if (result != VAULT_OK)
     goto cleanup;
 
-  size_t kdf_mem_size = 0;
-  uint32_t kdf_iter = 0;
-  uint32_t kdf_parallel = 0;
-  vault_get_kdf_params(&kdf_mem_size, &kdf_iter, &kdf_parallel);
-  uint32_t kdf_mem = (uint32_t)kdf_mem_size;
+  const uint32_t kdf_mem = memory;
+  const uint32_t kdf_iter = iterations;
+  const uint32_t kdf_parallel = VAULT_KDF_PARALLEL_EFFECTIVE;
 
   size_t path_len = strlen(path);
   temp_path = malloc(path_len + 5);
@@ -2431,7 +2450,8 @@ static int publish_root(int fd, uint32_t next, const vault_log_slot_t *root) {
 // A credential change prepares replacement wrappers in a private copy of
 // the index. Keep the original session until the first root is durable.
 static int log_commit_index(const uint8_t *new_master, const uint8_t *salt,
-                            const uint8_t *wrapped_mk) {
+                            const uint8_t *wrapped_mk, uint32_t memory,
+                            uint32_t iterations) {
   const uint8_t *master = new_master ? new_master : g_vault.master_key;
   vault_entry_t *copy = NULL;
   if (g_vault.container_format != VAULT_CONTAINER_LOG ||
@@ -2502,8 +2522,8 @@ static int log_commit_index(const uint8_t *new_master, const uint8_t *salt,
   uint32_t next_slot = (g_vault.active_root_slot + 1) % VAULT_LOG_SLOT_COUNT;
   vault_log_slot_t root;
   result = log_fill_slot(
-      &root, sequence, g_vault.vault_id, salt, g_vault.kdf_mem,
-      g_vault.kdf_iter, g_vault.kdf_parallel, wrapped_mk, wrapped_index_key,
+      &root, sequence, g_vault.vault_id, salt, memory, iterations,
+      g_vault.kdf_parallel, wrapped_mk, wrapped_index_key,
       index_offset, index_record_len, committed_size, master);
   if (result != VAULT_OK)
     goto cleanup;
@@ -2516,6 +2536,8 @@ static int log_commit_index(const uint8_t *new_master, const uint8_t *salt,
     g_vault.entries = copy;
     copy = NULL;
     memcpy(g_vault.master_key, master, VAULT_KEY_LEN);
+    g_vault.kdf_mem = memory;
+    g_vault.kdf_iter = iterations;
     memcpy(g_vault.salt, salt, VAULT_SALT_LEN);
     memcpy(g_vault.wrapped_mk, wrapped_mk, WRAPPED_MK_SIZE);
   }
@@ -2568,6 +2590,65 @@ int vault_verify_password(const uint8_t *passphrase, size_t pass_len) {
   return result;
 }
 
+static int rotate_master(const uint8_t *new_passphrase, size_t new_pass_len,
+                         uint32_t memory, uint32_t iterations) {
+  uint8_t new_master[VAULT_KEY_LEN] = {0};
+  uint8_t new_kek[VAULT_KEY_LEN] = {0};
+  uint8_t new_salt[VAULT_SALT_LEN];
+  uint8_t new_wrapped_mk[WRAPPED_MK_SIZE];
+  uint8_t nonce[VAULT_NONCE_LEN];
+  vault_random_bytes(new_salt, VAULT_SALT_LEN);
+  int result = vault_kdf_derive_with_params(new_passphrase, new_pass_len,
+                                            new_salt, memory, iterations, new_kek);
+  if (result != VAULT_OK)
+    goto cleanup;
+
+  // Rotate the master key only. Existing file keys and ciphertext stay put.
+  vault_random_bytes(new_master, sizeof(new_master));
+  result = vault_aead_encrypt(new_kek, NULL, g_vault.vault_id, VAULT_ID_LEN,
+                              new_master, sizeof(new_master),
+                              new_wrapped_mk + VAULT_NONCE_LEN, nonce);
+  if (result != VAULT_OK)
+    goto cleanup;
+  memcpy(new_wrapped_mk, nonce, sizeof(nonce));
+  if (atomic_load(&interrupt_copies)) {
+    result = VAULT_ERR_NOT_OPEN;
+    goto cleanup;
+  }
+  result = log_commit_index(new_master, new_salt, new_wrapped_mk, memory,
+                            iterations);
+
+cleanup:
+  vault_zeroize(new_master, sizeof(new_master));
+  vault_zeroize(new_kek, VAULT_KEY_LEN);
+  vault_zeroize(new_wrapped_mk, WRAPPED_MK_SIZE);
+
+  return result;
+}
+
+int vault_upgrade_kdf(const uint8_t *passphrase, size_t pass_len,
+                      uint32_t memory, uint32_t iterations) {
+  size_t device_memory;
+  vault_get_kdf_params(&device_memory, NULL, NULL);
+  if (!passphrase || !pass_len || pass_len > 1024 || memory > device_memory ||
+      !selectable_profile(memory, iterations))
+    return VAULT_ERR_INVALID_PARAM;
+  if (!vault_ready())
+    return VAULT_ERR_STATE_MISMATCH;
+  if (memory < g_vault.kdf_mem || iterations < g_vault.kdf_iter ||
+      (memory == g_vault.kdf_mem && iterations == g_vault.kdf_iter))
+    return VAULT_ERR_INVALID_PARAM;
+  if (atomic_load(&interrupt_copies))
+    return VAULT_ERR_NOT_OPEN;
+  // An upgrade must keep the same password, including legacy credentials.
+  int result = vault_verify_password(passphrase, pass_len);
+  if (result != VAULT_OK)
+    return result;
+  if (atomic_load(&interrupt_copies))
+    return VAULT_ERR_NOT_OPEN;
+  return rotate_master(passphrase, pass_len, memory, iterations);
+}
+
 int vault_change_password(const uint8_t *old_passphrase, size_t old_pass_len,
                           const uint8_t *new_passphrase, size_t new_pass_len) {
   if (!old_passphrase || !new_passphrase) {
@@ -2592,34 +2673,8 @@ int vault_change_password(const uint8_t *old_passphrase, size_t old_pass_len,
   if (result != VAULT_OK)
     return result;
 
-  uint8_t new_master[VAULT_KEY_LEN] = {0};
-  uint8_t new_kek[VAULT_KEY_LEN] = {0};
-  uint8_t new_salt[VAULT_SALT_LEN];
-  uint8_t new_wrapped_mk[WRAPPED_MK_SIZE];
-  uint8_t nonce[VAULT_NONCE_LEN];
-  vault_random_bytes(new_salt, VAULT_SALT_LEN);
-  result =
-      vault_kdf_derive_with_params(new_passphrase, new_pass_len, new_salt,
-                                   g_vault.kdf_mem, g_vault.kdf_iter, new_kek);
-  if (result != VAULT_OK)
-    goto cleanup;
-
-  // Rotate the master key only. Existing file keys and ciphertext stay put.
-  vault_random_bytes(new_master, sizeof(new_master));
-  result = vault_aead_encrypt(new_kek, NULL, g_vault.vault_id, VAULT_ID_LEN,
-                              new_master, sizeof(new_master),
-                              new_wrapped_mk + VAULT_NONCE_LEN, nonce);
-  if (result != VAULT_OK)
-    goto cleanup;
-  memcpy(new_wrapped_mk, nonce, sizeof(nonce));
-  result = log_commit_index(new_master, new_salt, new_wrapped_mk);
-
-cleanup:
-  vault_zeroize(new_master, sizeof(new_master));
-  vault_zeroize(new_kek, VAULT_KEY_LEN);
-  vault_zeroize(new_wrapped_mk, WRAPPED_MK_SIZE);
-
-  return result;
+  return rotate_master(new_passphrase, new_pass_len, g_vault.kdf_mem,
+                       g_vault.kdf_iter);
 }
 
 // Appending a new authenticated index does not rewrite payloads.
@@ -2631,7 +2686,8 @@ int vault_save_index_only(void) {
 
   if (g_vault.container_format != VAULT_CONTAINER_LOG)
     return VAULT_ERR_STATE_MISMATCH;
-  return log_commit_index(NULL, g_vault.salt, g_vault.wrapped_mk);
+  return log_commit_index(NULL, g_vault.salt, g_vault.wrapped_mk,
+                          g_vault.kdf_mem, g_vault.kdf_iter);
 }
 
 static int log_append_entry(const vault_entry_t *new_entry,

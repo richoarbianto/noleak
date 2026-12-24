@@ -45,17 +45,15 @@ static inline int vault_metadata_lengths_valid(size_t name_len, size_t mime_len)
 #define VAULT_KDF_PARALLEL_EFFECTIVE 1
 #define VAULT_KDF_PARALLEL_LEGACY_COMPAT 2
 
-// Profile 0: High-end (4GB+ RAM) - Maximum security
+// Automatic memory tiers. See vault_select_kdf_profile for device thresholds.
 #define VAULT_KDF_MEM_HIGH (256 * 1024 * 1024) // 256 MB
 #define VAULT_KDF_ITER_HIGH 3
 #define VAULT_KDF_PARALLEL_HIGH VAULT_KDF_PARALLEL_EFFECTIVE
 
-// Profile 1: Medium (2-4GB RAM) - Good balance
 #define VAULT_KDF_MEM_MEDIUM (128 * 1024 * 1024) // 128 MB
 #define VAULT_KDF_ITER_MEDIUM 3
 #define VAULT_KDF_PARALLEL_MEDIUM VAULT_KDF_PARALLEL_EFFECTIVE
 
-// Profile 2: Low-end (<2GB RAM) - Lighter for weak devices
 #define VAULT_KDF_MEM_LOW (64 * 1024 * 1024) // 64 MB
 #define VAULT_KDF_MEM_MIN_COMPAT (32 * 1024 * 1024) // Legacy vaults
 #define VAULT_KDF_ITER_LOW 3
@@ -243,19 +241,6 @@ void vault_get_kdf_params(size_t *mem_out, uint32_t *iter_out,
                           uint32_t *parallel_out);
 
 /**
- * Derive key from passphrase using Argon2id
- * Uses global adaptive parameters (for vault creation)
- * @param passphrase User passphrase
- * @param pass_len Length of passphrase
- * @param salt 16-byte salt
- * @param key_out Output 32-byte key
- * @return VAULT_OK on success
- */
-int vault_kdf_derive(const uint8_t *passphrase, size_t pass_len,
-                     const uint8_t salt[VAULT_SALT_LEN],
-                     uint8_t key_out[VAULT_KEY_LEN]);
-
-/**
  * Derive key from passphrase with explicit KDF parameters
  * Used for opening existing vaults with stored params
  * @param passphrase User passphrase
@@ -363,6 +348,10 @@ int vault_secure_wipe_file(const char *path);
 int vault_new_passphrase_rating(const uint8_t *pass, size_t len);
 int vault_valid_new_passphrase(const uint8_t *pass, size_t len);
 int vault_create(const char *path, const uint8_t *passphrase, size_t pass_len);
+int vault_create_profile(const char *path, const uint8_t *passphrase,
+                         size_t pass_len, uint32_t memory, uint32_t iterations);
+int vault_upgrade_kdf(const uint8_t *passphrase, size_t pass_len,
+                      uint32_t memory, uint32_t iterations);
 
 /**
  * Open an existing vault

@@ -281,6 +281,76 @@ int main(void) {
   vault_close();
   puts("PASS interrupted password commit accepts only new credentials");
 
+  const uint32_t low = VAULT_KDF_MEM_LOW, medium = VAULT_KDF_MEM_MEDIUM;
+  CHECK(vault_create_profile("new.dat", PASS(original), low, 2) ==
+        VAULT_ERR_INVALID_PARAM);
+  CHECK(vault_create_profile("new.dat", PASS(original), medium, 4) ==
+        VAULT_ERR_INVALID_PARAM);
+  OK(vault_create_profile("new.dat", PASS(original), low, 4));
+  OK(vault_open("new.dat", PASS(original)));
+  CHECK(g_vault.kdf_mem == low && g_vault.kdf_iter == 4);
+  vault_close();
+  OK(vault_open(active, PASS(original)));
+  fingerprint(active, hash);
+  CHECK(vault_upgrade_kdf(PASS(changed), low, 4) == VAULT_ERR_AUTH_FAIL);
+  CHECK(vault_upgrade_kdf(PASS(original), low, 3) == VAULT_ERR_INVALID_PARAM);
+  CHECK(vault_upgrade_kdf(PASS(original), medium, 4) == VAULT_ERR_INVALID_PARAM);
+  CHECK(vault_upgrade_kdf(PASS(original), low, 12) == VAULT_ERR_INVALID_PARAM);
+  vault_interrupt_copies(1);
+  CHECK(vault_upgrade_kdf(PASS(original), low, 4) == VAULT_ERR_NOT_OPEN);
+  vault_interrupt_copies(0);
+  no_space = 1;
+  CHECK(vault_upgrade_kdf(PASS(original), low, 4) == VAULT_ERR_NO_SPACE);
+  no_space = 0;
+  unchanged(hash);
+  fail_stage = 1;
+  CHECK(vault_upgrade_kdf(PASS(original), low, 4) == VAULT_ERR_IO);
+  fail_stage = 0;
+  vault_close();
+  OK(vault_open(active, PASS(original)));
+  CHECK(g_vault.kdf_mem == low && g_vault.kdf_iter == 3);
+  check_files(id, video);
+  uint8_t old_salt[VAULT_SALT_LEN];
+  memcpy(old_salt, g_vault.salt, sizeof(old_salt));
+  memcpy(old_key, g_vault.master_key, 32);
+  OK(unwrap_file_key(&g_vault.entries[0], &aad, old_file_key));
+  data_offset = g_vault.entries[0].data_offset;
+  last_chunk = g_vault.entries[1].chunks[1].offset;
+  before = fingerprint(active, hash);
+  OK(vault_upgrade_kdf(PASS(original), low, 4));
+  CHECK(memcmp(old_salt, g_vault.salt, sizeof(old_salt)));
+  CHECK(memcmp(old_key, g_vault.master_key, 32));
+  OK(unwrap_file_key(&g_vault.entries[0], &aad, new_file_key));
+  CHECK(!memcmp(old_file_key, new_file_key, 32));
+  CHECK(data_offset == g_vault.entries[0].data_offset);
+  CHECK(last_chunk == g_vault.entries[1].chunks[1].offset);
+  CHECK(fingerprint(active, hash) == before + g_vault.index_length);
+  vault_zeroize(old_key, 32);
+  vault_zeroize(old_file_key, 32);
+  vault_zeroize(new_file_key, 32);
+  vault_close();
+  OK(vault_open(active, PASS(original)));
+  CHECK(g_vault.kdf_mem == low && g_vault.kdf_iter == 4);
+  vault_set_kdf_profile_by_ram(4096, 2048, 0, 1);
+  CHECK(vault_upgrade_kdf(PASS(original), medium, 3) == VAULT_ERR_INVALID_PARAM);
+  unchanged(hash);
+  fail_slot = 2;
+  CHECK(vault_upgrade_kdf(PASS(original), medium, 4) ==
+        VAULT_ERR_RETIREMENT_PENDING);
+  CHECK(!vault_ready());
+  vault_close();
+  OK(vault_open(active, PASS(original)));
+  CHECK(vault_ready() && g_vault.kdf_mem == medium && g_vault.kdf_iter == 4);
+  CHECK(vault_upgrade_kdf(PASS(original), low, 4) == VAULT_ERR_INVALID_PARAM);
+  check_files(id, video);
+  vault_close();
+  OK(vault_open(backup, PASS(original)));
+  CHECK(g_vault.kdf_mem == low && g_vault.kdf_iter == 3);
+  check_files(id, video);
+  vault_close();
+  puts("PASS selected creation, monotone KDF upgrade, same credentials and "
+       "file keys, failure recovery, old backup");
+
   FILE *partial = fopen(active, "r+b");
   CHECK(partial && ftruncate(fileno(partial), 512) == 0 &&
         fclose(partial) == 0);

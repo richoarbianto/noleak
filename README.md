@@ -142,7 +142,7 @@ Implemented controls include:
 - no Android `INTERNET` permission;
 - Android backup and data extraction disabled;
 - XChaCha20-Poly1305 authenticated encryption through libsodium;
-- Argon2id passphrase derivation; new vaults select 64, 128, or 256 MiB from current Android memory signals and process architecture, while existing vaults always use the exact parameters stored in their header. The current libsodium `crypto_pwhash` API uses effective parallelism 1; legacy NoLeak headers containing 2 remain readable because older builds stored that value without applying it;
+- Argon2id passphrase derivation. New vaults start at 64, 128 or 256 MiB and three passes according to available memory, total RAM and process architecture. NoLeak uses the stored settings for every unlock. The libsodium `crypto_pwhash` API uses effective parallelism 1. Legacy headers containing 2 remain readable because older builds stored that value without applying it.
 - imported vault headers are validated before registration, and the app warns when their memory or work-factor profile exceeds the profile selected for the current device;
 - a random vault master key wrapped by the passphrase-derived key;
 - a separate random data-encryption key for each file, wrapped by the vault master key;
@@ -191,6 +191,10 @@ Current `VAULTL2` vaults need no format migration. A normal unlock reads the fil
 The app records a SHA-256 digest of the authenticated root for each local vault. Android Keystore protects the record with HMAC-SHA256. An update records the expected next digest before publishing the root. This lets NoLeak recognize an interrupted commit even when compaction changes the sequence. A recognized incomplete write can be recovered through a verified encrypted copy. Ambiguous state blocks changes and exports. If cleanup is pending, reopen with the current passphrase before continuing.
 
 The local check starts at creation or the first authenticated open after an update or import. It cannot detect a rollback that predates that baseline, or a coordinated restore of the vault and its matching local state. It does not revoke independent backups. Preserve a verified backup before clearing app data, reinstalling, or moving to another device.
+
+**Optional Argon2id upgrades.** When creating a vault, NoLeak times a local derivation with public sample data and may offer a fourth pass. For existing vaults, it uses the duration of a successful open and offers an upgrade only after biometric confirmation. The estimate scales with memory and pass count, prioritizes memory within the device tier and targets about one second per derivation. Actual times vary. NoLeak skips suggestions on low-RAM devices and under memory pressure. The automatic profile remains available during creation. A declined suggestion is remembered locally for that vault.
+
+An upgrade requires confirmation and rechecks the same password. It never reduces either parameter or retries with a cheaper profile. Vaults above four passes keep their settings. Upgrades use the same commit procedure as password changes, so no format migration is needed. Unlocking may take longer, and devices with less RAM may have trouble opening future backups. Existing backups keep their previous protection. If cleanup is interrupted, reopen with the same password.
 
 Password changes use a new salt, master key and index key. NoLeak rewraps each existing file key in memory and commits a new encrypted index. It does not read or rewrite the file payloads. The cost depends on the KDF and index size, including the number of file and chunk records.
 

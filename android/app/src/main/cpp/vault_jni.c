@@ -122,6 +122,35 @@ static void native_interrupt_copies(JNIEnv *env, jobject self, jboolean interrup
     vault_interrupt_copies(interrupt == JNI_TRUE);
 }
 
+// Time one automatic-profile derivation with public inputs before creation.
+static jint native_measure_kdf(JNIEnv *env, jobject self) {
+    UNUSED(env);
+    UNUSED(self);
+    size_t memory;
+    uint32_t iterations;
+    vault_get_kdf_params(&memory, &iterations, NULL);
+    const uint8_t sample[] = "NoLeak local timing";
+    const uint8_t salt[VAULT_SALT_LEN] = {0};
+    uint8_t key[VAULT_KEY_LEN];
+    int status = vault_kdf_derive_with_params(sample, sizeof(sample) - 1, salt,
+                                              (uint32_t)memory, iterations, key);
+    vault_zeroize(key, sizeof(key));
+    return status;
+}
+
+static jint native_upgrade_kdf(JNIEnv *env, jobject self, jbyteArray passphrase,
+                               jint memory, jint iterations) {
+    UNUSED(self);
+    size_t len;
+    uint8_t *pass = jbytearray_to_uint8(env, passphrase, &len);
+    if (!pass) return VAULT_ERR_MEMORY;
+    jbytearray_zeroize(env, passphrase);
+    int result = vault_upgrade_kdf(pass, len, memory, iterations);
+    vault_zeroize(pass, len);
+    free(pass);
+    return result;
+}
+
 static jint native_snapshot(JNIEnv *env, jobject self, jstring target) {
     UNUSED(self);
     char *path = jstring_to_cstring(env, target);
@@ -184,10 +213,12 @@ Java_com_noleak_noleak_vault_VaultEngine_nativeGetKdfInfo(JNIEnv* env,
     } else {
         vault_get_kdf_params(&memory, &iterations, &parallel);
     }
-    jlong values[4] = {(jlong)memory, (jlong)iterations, (jlong)parallel,
-                       g_vault.is_open ? 1 : 0};
-    jlongArray result = (*env)->NewLongArray(env, 4);
-    if (result) (*env)->SetLongArrayRegion(env, result, 0, 4, values);
+    size_t device_memory;
+    vault_get_kdf_params(&device_memory, NULL, NULL);
+    jlong values[5] = {(jlong)memory, (jlong)iterations, (jlong)parallel,
+                       g_vault.is_open ? 1 : 0, (jlong)device_memory};
+    jlongArray result = (*env)->NewLongArray(env, 5);
+    if (result) (*env)->SetLongArrayRegion(env, result, 0, 5, values);
     return result;
 }
 
@@ -240,7 +271,7 @@ JNIEXPORT jint JNICALL
 Java_com_noleak_noleak_vault_VaultEngine_nativeCreate(
     JNIEnv* env, jclass clazz,
     jstring path,
-    jbyteArray passphrase
+    jbyteArray passphrase, jint memory, jint iterations
 ) {
     UNUSED(clazz);
     char* c_path = jstring_to_cstring(env, path);
@@ -256,7 +287,7 @@ Java_com_noleak_noleak_vault_VaultEngine_nativeCreate(
     }
     jbytearray_zeroize(env, passphrase);
     
-    int result = vault_create(c_path, pass, pass_len);
+    int result = vault_create_profile(c_path, pass, pass_len, memory, iterations);
     
     vault_zeroize(pass, pass_len);
     free(pass);
@@ -625,7 +656,7 @@ static JNINativeMethod gMethods[] = {
     {"nativeSetKdfProfile", "(JJZZ)V", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeSetKdfProfile},
     {"nativeGetKdfInfo", "()[J", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeGetKdfInfo},
     {"nativeInspectKdfInfo", "(Ljava/lang/String;)[J", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeInspectKdfInfo},
-    {"nativeCreate", "(Ljava/lang/String;[B)I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeCreate},
+    {"nativeCreate", "(Ljava/lang/String;[BII)I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeCreate},
     {"nativeOpen", "(Ljava/lang/String;[B)I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeOpen},
     {"nativeVerifyPassword", "([B)I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeVerifyPassword},
     {"nativeClose", "()V", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeClose},
@@ -636,6 +667,8 @@ static JNINativeMethod gMethods[] = {
     {"nativeDeleteFile", "([B)I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeDeleteFile},
     {"nativeRenameFile", "([BLjava/lang/String;)I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeRenameFile},
     {"nativeInterruptCopies", "(Z)V", (void*)native_interrupt_copies},
+    {"nativeMeasureKdf", "()I", (void*)native_measure_kdf},
+    {"nativeUpgradeKdf", "([BII)I", (void*)native_upgrade_kdf},
     {"nativeSnapshot", "(Ljava/lang/String;)I", (void*)native_snapshot},
     {"nativeReady", "()Z", (void*)native_ready},
     {"nativePending", "()Z", (void*)native_pending},

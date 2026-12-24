@@ -310,6 +310,7 @@ class VaultRegistry private constructor(private val context: Context) {
         }
         
         runCatching { VaultCheckpoint(context, vaultFile.absolutePath).delete() }
+        KdfPrompt.forget(context, vaultFile)
         // Remove from registry
         vaults.removeIf { it.id == vaultId || it.filename == vault.filename }
         if (!saveRegistry(vaults)) return false

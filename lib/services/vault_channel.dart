@@ -203,6 +203,22 @@ class VaultChannel {
     return result.map((e) => Map<String, dynamic>.from(e as Map)).toList();
   }
 
+  /// Android returns a single-use approval only after biometrics and consent.
+  static Future<bool> authenticateVaultUnlock(Uint8List passphrase) async {
+    try {
+      final reply =
+          await _channel.invokeMethod<Object>('authenticateVaultUnlock');
+      if (reply is! String || reply.isEmpty) return reply == true;
+      return await _channel.invokeMethod<bool>('upgradeVaultKdf', {
+            'id': reply,
+            'password': passphrase,
+          }) ??
+          false;
+    } finally {
+      passphrase.fillRange(0, passphrase.length, 0);
+    }
+  }
+
   /// Authenticate with biometric
   static Future<bool> authenticateBiometric({bool throwOnError = false}) async {
     try {

@@ -32,6 +32,9 @@ import com.noleak.noleak.vault.LocalPicker
 import com.noleak.noleak.vault.SafFileHandler
 import com.noleak.noleak.vault.StreamingImportHandler
 import com.noleak.noleak.vault.VaultBridge
+import com.noleak.noleak.vault.KdfProfile
+import com.noleak.noleak.vault.KdfPrompt
+import com.noleak.noleak.vault.UnlockSession
 import com.noleak.noleak.vault.VaultEngine
 import com.noleak.noleak.vault.VaultException
 import com.noleak.noleak.vault.VaultRegistry
@@ -148,8 +151,15 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     private var importProgressSink: EventChannel.EventSink? = null
     private var transferProgressChannel: EventChannel? = null
     private var transferProgressSink: EventChannel.EventSink? = null
-    private class PendingUnlock(val path: String)
-    private var pendingUnlock: PendingUnlock? = null
+    private lateinit var engine: VaultEngine
+    private lateinit var kdfPrompt: KdfPrompt
+    private var pendingUnlock: UnlockSession? = null
+    private data class ApprovedKdf(
+        val session: UnlockSession, val profile: KdfProfile,
+        val id: String = java.util.UUID.randomUUID().toString(),
+        val expires: Long = android.os.SystemClock.elapsedRealtime() + 15_000L
+    )
+    private var approvedKdf: ApprovedKdf? = null
     private val importIdRandom = SecureRandom()
     private val videoTextures = ConcurrentHashMap<Int, TextureRegistry.SurfaceTextureEntry>()
     private val videoSurfaces = ConcurrentHashMap<Int, Surface>()
@@ -211,6 +221,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             try {
                 val accepted = passwordRateLimiter.tryAttempt {
                     pendingUnlock = null
+                    approvedKdf = null
                     // Creation also uses the single native session, but has no existing vault.
                     if (path == null) {
                         action("")
@@ -285,6 +296,9 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                     "The change was saved, but the previous vault root still needs cleanup. Close and reopen the vault before exporting.",
                     null
                 )
+            error is VaultException && error.errorCode == VaultEngine.VAULT_ERR_MEMORY &&
+                (defaultCode == "CREATE_FAILED" || defaultCode == "UPGRADE_FAILED") ->
+                result.error("KDF_MEMORY_REQUIRED", "Not enough memory for the selected profile. Free memory and try again.", null)
             error is VaultException && error.errorCode == VaultEngine.VAULT_ERR_MEMORY ->
                 result.error(
                     "KDF_MEMORY_REQUIRED",
@@ -308,6 +322,8 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         
         val context = binding.applicationContext
         vaultBridge = VaultBridge.getInstance(context)
+        engine = VaultEngine.getInstance(context)
+        kdfPrompt = KdfPrompt(context)
         vaultRegistry = VaultRegistry.getInstance(context)
         securityManager = SecurityManager.getInstance(context)
         secureKeyManager = SecureKeyManager(context)
@@ -412,6 +428,8 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             "getEntryCount" -> handleGetEntryCount(result)
             "listFiles" -> handleListFiles(result)
             "authenticateBiometric" -> handleAuthenticateBiometric(result)
+            "authenticateVaultUnlock" -> handleAuthenticateBiometric(result, forUnlock = true)
+            "upgradeVaultKdf" -> handleUpgradeVaultKdf(call, result)
             // Video methods
             "openVideo" -> handleOpenVideo(call, result)
             "playVideo" -> handlePlayVideo(call, result)
@@ -467,12 +485,36 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         result.success(vaultBridge.isVaultOpen())
     }
     
+    private data class CreationChoice(val selected: KdfProfile, val declined: KdfProfile?)
+
+    private suspend fun chooseCreationProfile(result: MethodChannel.Result): CreationChoice? {
+        return try {
+            val host = activity as? FragmentActivity ?: error("Activity unavailable")
+            val plan = withContext(Dispatchers.IO) {
+                check(vaultBridge.checkEnvironment()) { "Environment not supported" }
+                engine.creationPlan()
+            }
+            val selected = kdfPrompt.choose(host, plan)
+            if (selected == null || activity !== host || !KdfPrompt.inForeground(host)) {
+                result.error("CANCELLED", "Vault creation cancelled.", null)
+                null
+            } else CreationChoice(selected, plan.stronger?.takeIf { selected == plan.baseline })
+        } catch (e: Exception) {
+            reportVaultFailure(e, result, "CREATE_FAILED")
+            null
+        }
+    }
+
     private fun handleCreateVault(call: MethodCall, result: MethodChannel.Result) {
         val passphrase = passwordBytes(call, "passphrase", result, newCredential = true) ?: return
 
         launchPasswordCheck(result, passphrase) {
-            vaultBridge.createVault(passphrase).fold(
-                onSuccess = { result.success(true) },
+            val choice = chooseCreationProfile(result) ?: return@launchPasswordCheck
+            vaultBridge.createVault(passphrase, choice.selected).fold(
+                onSuccess = {
+                    choice.declined?.let { kdfPrompt.rememberDecline(vaultRegistry.legacyPath(), it) }
+                    result.success(true)
+                },
                 onFailure = { e -> reportVaultFailure(e, result, "CREATE_FAILED") }
             )
         }
@@ -486,7 +528,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         launchPasswordCheck(result, passphrase, path = vaultPath, registryId = legacyId) { limiterVaultId ->
             vaultBridge.openVault(passphrase).fold(
                 onSuccess = {
-                    pendingUnlock = PendingUnlock(vaultPath)
+                    pendingUnlock = engine.unlockSession(vaultPath)
                     result.success(true)
                 },
                 onFailure = { e ->
@@ -502,6 +544,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
 
     private fun handleCloseVault(result: MethodChannel.Result) {
         pendingUnlock = null
+        approvedKdf = null
         scope.launch {
             closeMediaPlayers()
             vaultBridge.closeVault()
@@ -1628,26 +1671,80 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         }
     }
     
-    private fun handleAuthenticateBiometric(result: MethodChannel.Result) {
-        val currentActivity = activity
-        if (currentActivity == null || currentActivity !is FragmentActivity) {
+    private fun handleAuthenticateBiometric(result: MethodChannel.Result, forUnlock: Boolean = false) {
+        val host = activity as? FragmentActivity
+        if (host == null) {
             result.error("NO_ACTIVITY", "FragmentActivity required", null)
             return
         }
-        
         val unlock = pendingUnlock
         secureKeyManager.authenticateWithBiometric(
-            activity = currentActivity,
+            activity = host,
             onSuccess = {
-                if (unlock != null && pendingUnlock === unlock &&
-                    vaultBridge.getCurrentVaultPath() == unlock.path && vaultBridge.isVaultOpen()) {
+                if (!forUnlock) {
+                    result.success(true)
+                } else if (unlock == null || pendingUnlock !== unlock ||
+                    engine.unlockSession(unlock.path) != unlock) {
+                    result.error("AUTH_FAILED", "Unlock session expired.", null)
+                } else {
                     pendingUnlock = null
                     passwordRateLimiter.recordSuccess(File(unlock.path).name)
+                    scope.launch { finishUnlock(host, unlock, result) }
                 }
-                result.success(true)
             },
             onError = { error -> result.error("AUTH_FAILED", error, null) }
         )
+    }
+
+    private suspend fun finishUnlock(
+        host: FragmentActivity, session: UnlockSession, result: MethodChannel.Result
+    ) {
+        try {
+            val plan = withContext(Dispatchers.IO) { engine.upgradePlan(session) }
+            val target = plan?.stronger
+            val selected = plan?.let { kdfPrompt.choose(host, it, session.path) }
+            if (activity !== host || !KdfPrompt.inForeground(host) ||
+                engine.unlockSession(session.path) != session || !vaultBridge.checkEnvironment() ||
+                (target != null && selected == null)) {
+                result.error("CANCELLED", "Unlock cancelled. Please try again.", null)
+            } else if (target != null && selected == target) {
+                // Only the one-time approval crosses the channel. No native password is retained.
+                val approval = ApprovedKdf(session, target)
+                approvedKdf = approval
+                result.success(approval.id)
+            } else {
+                if (target != null) kdfPrompt.rememberDecline(session.path, target)
+                result.success(true)
+            }
+        } catch (e: Exception) {
+            reportVaultFailure(e, result, "OPEN_FAILED")
+        }
+    }
+
+    private fun handleUpgradeVaultKdf(call: MethodCall, result: MethodChannel.Result) {
+        val approval = approvedKdf
+        approvedKdf = null
+        val password = passwordBytes(call, "password", result) ?: return
+        val host = activity as? FragmentActivity
+        if (approval == null || approval.id != call.argument<String>("id") || host == null ||
+            !KdfPrompt.inForeground(host) || android.os.SystemClock.elapsedRealtime() >= approval.expires) {
+            VaultEngine.secureZeroize(password)
+            result.error("AUTH_FAILED", "Unlock session expired.", null)
+            return
+        }
+        launchPasswordCheck(result, password, path = approval.session.path) { id ->
+            try {
+                vaultBridge.upgradeKdf(approval.session, password, approval.profile).fold(
+                    onSuccess = { result.success(true) },
+                    onFailure = { error ->
+                        if (error is VaultException && error.isAuthError()) reportAuthFailure(id, result)
+                        else reportVaultFailure(error, result, "UPGRADE_FAILED")
+                    }
+                )
+            } catch (e: Exception) {
+                reportVaultFailure(e, result, "UPGRADE_FAILED")
+            }
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
@@ -2609,6 +2706,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
 
         launchPasswordCheck(result, password) {
             try {
+                val choice = chooseCreationProfile(result) ?: return@launchPasswordCheck
                 // Create vault entry in registry
                 val entry = vaultRegistry.createVaultEntry()
                 if (entry == null) {
@@ -2618,19 +2716,11 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 
                 val (vaultId, vaultPath) = entry
                 
-                // Create the actual vault file with the VaultEngine
-                // Initialize vault engine if not already
-                val initResult = vaultBridge.initialize()
-                if (initResult.isFailure) {
-                    vaultRegistry.deleteVault(vaultId)
-                    result.error("INIT_FAILED", "Failed to initialize vault engine: ${initResult.exceptionOrNull()?.message}", null)
-                    return@launchPasswordCheck
-                }
-                
                 // Create vault at path
-                val createResult = vaultBridge.createVaultAtPath(vaultPath, password)
+                val createResult = vaultBridge.createVaultAtPath(vaultPath, password, choice.selected)
                 
                 if (createResult.isSuccess) {
+                    choice.declined?.let { kdfPrompt.rememberDecline(vaultPath, it) }
                     // Store encrypted title in vault
                     // Use type 1 (TEXT) for title metadata
                     val titleData = title.toByteArray(Charsets.UTF_8)
@@ -2982,7 +3072,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 if (vaultBridge.isVaultOpen()) vaultBridge.closeVault()
                 vaultBridge.openVaultAtPath(vaultPath, password).fold(
                     onSuccess = {
-                        pendingUnlock = PendingUnlock(vaultPath)
+                        pendingUnlock = engine.unlockSession(vaultPath)
                         result.success(true)
                     },
                     onFailure = { e ->

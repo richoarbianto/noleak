@@ -130,7 +130,7 @@ class VaultStateManager extends ChangeNotifier {
 
       // Require biometric after passphrase
       final biometricSuccess =
-          await VaultChannel.authenticateBiometric(throwOnError: true);
+          await VaultChannel.authenticateVaultUnlock(passphrase);
       if (!biometricSuccess) {
         throw Exception('Biometric authentication required');
       }

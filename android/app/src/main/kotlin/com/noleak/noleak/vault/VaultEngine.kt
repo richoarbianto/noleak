@@ -1,6 +1,7 @@
 package com.noleak.noleak.vault
 
 import android.content.Context
+import android.os.SystemClock
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 import com.noleak.noleak.security.SecureLog
@@ -76,7 +77,9 @@ class VaultEngine private constructor(private val context: Context) {
     )
     private external fun nativeGetKdfInfo(): LongArray?
     private external fun nativeInspectKdfInfo(path: String): LongArray?
-    private external fun nativeCreate(path: String, passphrase: ByteArray): Int
+    private external fun nativeCreate(path: String, passphrase: ByteArray, bytes: Int, passes: Int): Int
+    private external fun nativeMeasureKdf(): Int
+    private external fun nativeUpgradeKdf(passphrase: ByteArray, bytes: Int, passes: Int): Int
     private external fun nativeOpen(path: String, passphrase: ByteArray): Int
     private external fun nativeVerifyPassword(passphrase: ByteArray): Int
     private external fun nativeClose()
@@ -118,6 +121,7 @@ class VaultEngine private constructor(private val context: Context) {
     private var initialized = false
     private val sessionGeneration = AtomicLong()
     private var vaultMutationVersion = 0L
+    private var openDurationMs = 0L
     
     // Track the currently open vault path for multi-vault support
     private var currentVaultPath: String? = null
@@ -193,7 +197,7 @@ class VaultEngine private constructor(private val context: Context) {
         }
     }
 
-    private fun configureKdfProfile() {
+    private fun configureKdfProfile(): MemoryProfileInput {
         val memory = getMemoryProfileInput()
         nativeSetKdfProfile(
             memory.totalRamMb,
@@ -202,6 +206,7 @@ class VaultEngine private constructor(private val context: Context) {
             memory.is64Bit
         )
         SecureLog.i("VaultEngine", "Selected KDF profile for ${memory.totalRamMb}MB RAM device")
+        return memory
     }
 
     private fun cleanupStalePendingImportsAfterOpen() {
@@ -235,57 +240,30 @@ class VaultEngine private constructor(private val context: Context) {
      * Create a new vault
      * SECURITY: Passphrase bytes are zeroized after use
      */
-    @Synchronized
-    fun create(passphrase: ByteArray): Result<Unit> {
-        configureKdfProfile()
-        val passBytes = passphrase.copyOf()
-        return try {
-            val result = nativeCreate(getVaultPath(), passBytes)
-            markCommittedMutation(result)
-            if (result == VAULT_OK) {
-                Result.success(Unit)
-            } else {
-                Result.failure(VaultException.fromCode(result))
-            }
-        } finally {
-            secureZeroize(passBytes)
-        }
-    }
-    
+    fun create(passphrase: ByteArray, profile: KdfProfile? = null) =
+        createAtPath(getVaultPath(), passphrase, profile)
+
     /**
      * Open an existing vault (legacy single-vault mode)
      * SECURITY: Passphrase bytes are zeroized after use
      */
-    fun open(passphrase: ByteArray): Result<Unit> {
-        val generation = sessionGeneration.get()
-        val path = getVaultPath()
-        val passBytes = passphrase.copyOf()
-        return synchronized(this) {
-            try {
-                if (generation != sessionGeneration.get()) {
-                    return@synchronized Result.failure(
-                        VaultException("Vault session invalidated", VAULT_ERR_NOT_OPEN)
-                    )
-                }
-                val result = nativeOpen(path, passBytes)
-                if (result == VAULT_OK) completeOpen(path, generation)
-                else Result.failure(VaultException.fromCode(result))
-            } finally {
-                secureZeroize(passBytes)
-            }
-        }
-    }
+    fun open(passphrase: ByteArray) = openAtPath(getVaultPath(), passphrase)
 
     /**
      * Create a vault at a specific path (for multi-vault support)
      * SECURITY: Passphrase bytes are zeroized after use
      */
     @Synchronized
-    fun createAtPath(path: String, passphrase: ByteArray): Result<Unit> {
+    fun createAtPath(path: String, passphrase: ByteArray, profile: KdfProfile? = null): Result<Unit> {
         configureKdfProfile()
+        val auto = deviceProfile()
+        val selected = profile ?: auto
+        if (selected.bytes != auto.bytes) {
+            return Result.failure(VaultException("Available memory changed. Please try again.", VAULT_ERR_IO))
+        }
         val passBytes = passphrase.copyOf()
         return try {
-            val result = nativeCreate(path, passBytes)
+            val result = nativeCreate(path, passBytes, selected.bytes, selected.passes)
             markCommittedMutation(result)
             if (result == VAULT_OK) {
                 Result.success(Unit)
@@ -311,7 +289,9 @@ class VaultEngine private constructor(private val context: Context) {
                         VaultException("Vault session invalidated", VAULT_ERR_NOT_OPEN)
                     )
                 }
+                val start = SystemClock.elapsedRealtime()
                 val result = nativeOpen(path, passBytes)
+                openDurationMs = if (result == VAULT_OK) SystemClock.elapsedRealtime() - start else 0L
                 if (result == VAULT_OK) completeOpen(path, generation)
                 else Result.failure(VaultException.fromCode(result))
             } finally {
@@ -349,6 +329,57 @@ class VaultEngine private constructor(private val context: Context) {
     @Synchronized
     fun isOpen(): Boolean {
         return nativeIsOpen()
+    }
+
+    private fun deviceProfile() = KdfProfile(checkNotNull(nativeGetKdfInfo())[4].toInt(), 3)
+
+    @Synchronized
+    fun creationPlan(): KdfPlan {
+        initialize().getOrThrow()
+        check(!nativeIsOpen()) { "Close the current vault before creating another one." }
+        val memory = configureKdfProfile()
+        val auto = deviceProfile()
+        if (memory.isLowRam) return KdfPlan(auto)
+        val start = SystemClock.elapsedRealtime()
+        val status = nativeMeasureKdf()
+        if (status != VAULT_OK) throw VaultException.fromCode(status)
+        return KdfPlan.recommend(auto, auto.bytes, SystemClock.elapsedRealtime() - start)
+    }
+
+    @Synchronized
+    fun unlockSession(path: String): UnlockSession? {
+        val generation = sessionGeneration.get()
+        if (currentVaultPath != path || !nativeIsOpen()) return null
+        return UnlockSession(path, generation, vaultMutationVersion)
+    }
+
+    @Synchronized
+    fun upgradePlan(session: UnlockSession): KdfPlan? {
+        if (unlockSession(session.path) != session || !nativeReady() ||
+            nativeStreamingListPending()?.isNotEmpty() == true || configureKdfProfile().isLowRam) return null
+        val info = nativeGetKdfInfo() ?: return null
+        val current = KdfProfile(info[0].toInt(), info[1].toInt())
+        return KdfPlan.recommend(current, info[4].toInt(), openDurationMs)
+    }
+
+    @Synchronized
+    fun upgradeKdf(session: UnlockSession, password: ByteArray, target: KdfProfile): Result<Unit> {
+        if (unlockSession(session.path) != session || !nativeReady() ||
+            nativeStreamingListPending()?.isNotEmpty() == true) {
+            return Result.failure(VaultException.fromCode(VAULT_ERR_STATE_MISMATCH))
+        }
+        if (configureKdfProfile().isLowRam || target.bytes > deviceProfile().bytes) {
+            return Result.failure(VaultException("Not enough available memory to upgrade.", VAULT_ERR_IO))
+        }
+        val copy = password.copyOf()
+        return try {
+            val status = nativeUpgradeKdf(copy, target.bytes, target.passes)
+            markCommittedMutation(status)
+            if (status == VAULT_OK) Result.success(Unit)
+            else Result.failure(VaultException.fromCode(status))
+        } finally {
+            secureZeroize(copy)
+        }
     }
 
     @Synchronized

@@ -70,13 +70,13 @@ class VaultBridge private constructor(private val context: Context) {
     /**
      * Create a new vault (with security check)
      */
-    suspend fun createVault(passphrase: ByteArray): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun createVault(passphrase: ByteArray, profile: KdfProfile): Result<Unit> = withContext(Dispatchers.IO) {
         if (!checkEnvironment()) {
             return@withContext Result.failure(SecurityException("Environment not supported"))
         }
         
         mutex.withLock {
-            vaultEngine.create(passphrase)
+            vaultEngine.create(passphrase, profile)
         }
     }
     
@@ -541,18 +541,26 @@ class VaultBridge private constructor(private val context: Context) {
         }
     }
 
+    suspend fun upgradeKdf(session: UnlockSession, password: ByteArray, target: KdfProfile) =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                if (!checkEnvironment()) Result.failure(SecurityException("Environment not supported"))
+                else vaultEngine.upgradeKdf(session, password, target)
+            }
+        }
+
     // ========== Multi-Vault Methods ==========
 
     /**
      * Create a vault at a specific path (for multi-vault support)
      */
-    suspend fun createVaultAtPath(path: String, passphrase: ByteArray): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun createVaultAtPath(path: String, passphrase: ByteArray, profile: KdfProfile): Result<Unit> = withContext(Dispatchers.IO) {
         if (!checkEnvironment()) {
             return@withContext Result.failure(SecurityException("Environment not supported"))
         }
         
         mutex.withLock {
-            vaultEngine.createAtPath(path, passphrase)
+            vaultEngine.createAtPath(path, passphrase, profile)
         }
     }
 

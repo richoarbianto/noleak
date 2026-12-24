@@ -75,6 +75,51 @@ class VaultStorageTest {
         }
     }
 
+    @Test fun recommendationsRespectTimeMemoryAndExistingCosts() {
+        val low = 64 * 1024 * 1024
+        val high = 4 * low
+        val auto = KdfProfile(low, 3)
+        assertEquals(KdfProfile(low, 4), KdfPlan.recommend(auto, low, 750).stronger)
+        assertNull(KdfPlan.recommend(auto, low, 751).stronger)
+        assertNull(KdfPlan.recommend(auto, low, 0).stronger)
+        assertEquals(KdfProfile(high, 4), KdfPlan.recommend(auto, high, 150).stronger)
+        assertEquals(KdfProfile(high, 3), KdfPlan.recommend(auto, high, 250).stronger)
+        assertNull(KdfPlan.recommend(KdfProfile(high, 3), low, 10).stronger)
+        assertNull(KdfPlan.recommend(KdfProfile(low, 12), high, 10).stronger)
+        assertNull(KdfPlan.recommend(KdfProfile(high, 4), high, 1).stronger)
+    }
+
+    @Test fun selectedCreationAndUpgradeKeepPasswordAndInvalidateOldSession() {
+        val plan = engine.creationPlan()
+        assertEquals(3, plan.baseline.passes)
+        val target = plan.baseline.copy(passes = 4)
+        engine.createAtPath(backup.path, first, target).getOrThrow()
+        engine.openAtPath(backup.path, first).getOrThrow()
+        assertEquals(4L, engine.getKdfInfo()["opslimit"])
+        engine.close()
+        engine.openAtPath(active.path, first).getOrThrow()
+        val stale = checkNotNull(engine.unlockSession(active.path))
+        engine.close()
+        engine.openAtPath(active.path, first).getOrThrow()
+        val live = checkNotNull(engine.unlockSession(active.path))
+        val original = active.readBytes()
+        assertTrue(engine.upgradeKdf(stale, first, target).isFailure)
+        assertTrue(engine.upgradeKdf(live, second, target).isFailure)
+        assertArrayEquals(original, active.readBytes())
+        engine.upgradeKdf(live, first, target).getOrThrow()
+        assertNotEquals(live, engine.unlockSession(active.path))
+        assertTrue(engine.upgradeKdf(live, first, target).isFailure)
+        engine.close()
+        engine.openAtPath(active.path, first).getOrThrow()
+        assertEquals(4L, engine.getKdfInfo()["opslimit"])
+        val reopened = checkNotNull(engine.unlockSession(active.path))
+        assertTrue(engine.upgradeKdf(reopened, first, plan.baseline).isFailure)
+        engine.changePassword(first, second).getOrThrow()
+        engine.close()
+        engine.openAtPath(active.path, second).getOrThrow()
+        assertEquals(4L, engine.getKdfInfo()["opslimit"])
+    }
+
     @Test fun newPassphrasesCheckedAtBothBoundaries() {
         val original = active.readBytes()
         engine.openAtPath(active.path, first).getOrThrow()

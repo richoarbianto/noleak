@@ -69,7 +69,7 @@ void main() {
 
     await tester.tap(find.text('Cryptography'));
     await tester.pump();
-    expect(find.text('256 MB'), findsOneWidget);
+    expect(find.text('256 MiB'), findsOneWidget);
     expect(find.textContaining('Next new vault'), findsNothing);
 
     await tester.tap(find.text('Protection'));
