@@ -285,6 +285,8 @@ class VaultRegistry private constructor(private val context: Context) {
         val vault = vaults.singleOrNull { it.id == vaultId } ?: return false
         val vaultFile = localVaultFile(vault.filename) ?: return false
         if (vaultFile.exists()) {
+            // Best-effort overwrite before unlinking. Continue deleting if an
+            // in-place overwrite fails (for example, on a full filesystem).
             try {
                 val buffer = ByteArray(64 * 1024)
                 val random = java.security.SecureRandom()
@@ -300,14 +302,14 @@ class VaultRegistry private constructor(private val context: Context) {
                     file.fd.sync()
                 }
             } catch (e: Exception) {
-                SecureLog.e(TAG, "Secure overwrite failed: ${e.message}")
-                return false
+                SecureLog.w(TAG, "Best-effort overwrite skipped: ${e.javaClass.simpleName}")
             }
             if (!vaultFile.delete()) {
                 SecureLog.e(TAG, "Failed to delete vault file")
                 return false
             }
         }
+        runCatching { File("${vaultFile.absolutePath}.tmp").delete() }
         
         runCatching { VaultCheckpoint(context, vaultFile.absolutePath).delete() }
         KdfPrompt.forget(context, vaultFile)

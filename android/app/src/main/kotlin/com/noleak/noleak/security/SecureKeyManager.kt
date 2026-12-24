@@ -1,5 +1,6 @@
 package com.noleak.noleak.security
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
@@ -202,6 +203,106 @@ class SecureKeyManager(private val context: Context) {
         } catch (e: Exception) {
             SecureLog.e(TAG, "Biometric key unavailable: ${e.javaClass.simpleName}", e)
             onError("Biometric key unavailable")
+        }
+    }
+
+    enum class ForceDeleteAuthMethod(val wireName: String) {
+        BIOMETRIC_STRONG("biometric"),
+        DEVICE_CREDENTIAL("device_credential"),
+        NONE("none")
+    }
+
+    /**
+     * Determine the strongest device-owner verification available for force-deleting a vault.
+     * Priority 1: Strong biometric (BIOMETRIC_STRONG)
+     * Priority 2: Device screen lock (PIN, pattern, or password)
+     * Priority 3: None (pragmatic fallback relies on the explicit countdown dialog)
+     */
+    fun forceDeleteAuthMethod(): ForceDeleteAuthMethod {
+        if (isBiometricAvailable()) {
+            return ForceDeleteAuthMethod.BIOMETRIC_STRONG
+        }
+        val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (keyguard?.isDeviceSecure == true) {
+            return ForceDeleteAuthMethod.DEVICE_CREDENTIAL
+        }
+        return ForceDeleteAuthMethod.NONE
+    }
+
+    /**
+     * Authenticate a destructive force-delete action using BiometricPrompt.
+     * Kept strictly separate from [authenticateWithBiometric] so vault unlock,
+     * export, and KDF upgrade never accept non-biometric fallback credentials.
+     */
+    fun authenticateForForceDelete(
+        activity: FragmentActivity,
+        method: ForceDeleteAuthMethod,
+        onSuccess: () -> Unit,
+        onError: (code: String, message: String) -> Unit
+    ) {
+        val executor = ContextCompat.getMainExecutor(context)
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                super.onAuthenticationSucceeded(result)
+                if (method == ForceDeleteAuthMethod.BIOMETRIC_STRONG &&
+                    result.cryptoObject?.cipher == null) {
+                    onError("AUTH_FAILED", "Biometric key authentication failed")
+                    return
+                }
+                onSuccess()
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                super.onAuthenticationError(errorCode, errString)
+                val cancelled = errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                    errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                    errorCode == BiometricPrompt.ERROR_CANCELED
+                onError(
+                    if (cancelled) "CANCELLED" else "AUTH_FAILED",
+                    if (cancelled) "Force delete cancelled." else errString.toString()
+                )
+            }
+
+            override fun onAuthenticationFailed() {
+                super.onAuthenticationFailed()
+            }
+        }
+
+        val biometricPrompt = BiometricPrompt(activity, executor, callback)
+        when (method) {
+            ForceDeleteAuthMethod.BIOMETRIC_STRONG -> {
+                val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("Force Delete Vault")
+                    .setSubtitle("Confirm with biometrics to permanently delete this vault")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    .setNegativeButtonText("Cancel")
+                    .build()
+                try {
+                    val cipher = getCipherForAuthWithRecovery()
+                    biometricPrompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+                } catch (e: Exception) {
+                    SecureLog.e(TAG, "Force-delete biometric key unavailable: ${e.javaClass.simpleName}", e)
+                    onError("AUTH_FAILED", "Biometric verification unavailable")
+                }
+            }
+            ForceDeleteAuthMethod.DEVICE_CREDENTIAL -> {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    onError("AUTH_FAILED", "Use system device credential flow on Android 10 or older")
+                    return
+                }
+                val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("Force Delete Vault")
+                    .setSubtitle("Confirm with your device PIN, pattern, or password")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                    .build()
+                try {
+                    biometricPrompt.authenticate(promptInfo)
+                } catch (e: Exception) {
+                    SecureLog.e(TAG, "Force-delete device credential failed: ${e.javaClass.simpleName}", e)
+                    onError("AUTH_FAILED", "Device screen lock verification unavailable")
+                }
+            }
+            ForceDeleteAuthMethod.NONE -> onSuccess()
         }
     }
 

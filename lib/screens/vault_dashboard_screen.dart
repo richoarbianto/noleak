@@ -30,6 +30,7 @@ import '../widgets/cyber_button.dart';
 import '../widgets/cyber_text_field.dart';
 import '../widgets/password_strength_meter.dart';
 import '../widgets/loading_overlay.dart';
+import '../widgets/vault_storage.dart';
 import '../widgets/secure_keyboard.dart';
 import '../widgets/responsive_layout.dart';
 import 'vault_info_screen.dart';
@@ -65,6 +66,7 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
   bool _isCreating = false;
   bool _isImporting = false;
   bool _isExporting = false;
+  bool _isDeleting = false;
   double? _importProgress;
   double? _exportProgress;
   StreamSubscription<TransferProgress>? _transferProgressSub;
@@ -391,55 +393,42 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
     }
   }
 
-  Future<void> _deleteVault(VaultInfo vault) async {
-    final confirm = await showDialog<bool>(
+  Future<void> _deleteVault(VaultInfo vault, int index) async {
+    final label = 'Vault #${index + 1}';
+    final revealedTitle =
+        _isRevealed(vault.id) ? _revealedDetails[vault.id] : null;
+    final action = await showDialog<VaultDeleteAction>(
       context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: CyberpunkTheme.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: CyberpunkTheme.error.withOpacity(0.3)),
-        ),
-        title: const Text(
-          'DELETE VAULT',
-          style: TextStyle(
-            color: CyberpunkTheme.error,
-            letterSpacing: 2,
-          ),
-        ),
-        content: const Text(
-          'Are you sure you want to delete this vault?\n\nThis will permanently delete all encrypted data. This action cannot be undone.',
-          style: TextStyle(color: CyberpunkTheme.textSecondary),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel',
-                style: TextStyle(color: CyberpunkTheme.textSecondary)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            style: TextButton.styleFrom(foregroundColor: CyberpunkTheme.error),
-            child: const Text('DELETE FOREVER'),
-          ),
-        ],
+      builder: (_) => VaultDeleteDialog(
+        vaultLabel: label,
+        sizeBytes: vault.sizeBytes,
+        createdAt: vault.createdAt,
+        revealedTitle: revealedTitle,
       ),
     );
 
-    if (confirm != true) return;
+    if (action == null || !mounted) return;
+
+    if (action == VaultDeleteAction.force) {
+      await _forceDeleteVault(vault, label, revealedTitle);
+      return;
+    }
 
     final password = await _askPassword(
         'Delete Vault', 'Enter password to delete this vault:');
-    if (password == null) return;
+    if (password == null || !mounted) return;
 
     bool success = false;
     Object? error;
+    setState(() => _isDeleting = true);
     try {
       success = await widget.registry.deleteVault(vault.id, password);
+      if (success) _wipeRevealedDetail(vault.id);
     } catch (e) {
       error = e;
     } finally {
       SecurePassphrase.zeroize(password);
+      if (mounted) setState(() => _isDeleting = false);
     }
 
     if (mounted) {
@@ -447,14 +436,68 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
         SnackBar(
           content: Text(success
               ? 'Vault deleted'
-              : error is PlatformException
-                  ? (error.message ?? 'Failed to delete vault')
-                  : 'Failed to delete vault'),
+              : _platformError(error ?? '', 'Failed to delete vault')),
           backgroundColor:
               success ? CyberpunkTheme.warning : CyberpunkTheme.error,
         ),
       );
     }
+  }
+
+  Future<void> _forceDeleteVault(
+    VaultInfo vault,
+    String label,
+    String? revealedTitle,
+  ) async {
+    String authMode = 'biometric';
+    try {
+      authMode = await VaultChannel.getForceDeleteAuthMode();
+    } catch (_) {
+      // Native forceDeleteVaultById still enforces the device tier on its own.
+    }
+    if (!mounted) return;
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (_) => ForceDeleteVaultDialog(
+        vaultLabel: label,
+        sizeBytes: vault.sizeBytes,
+        createdAt: vault.createdAt,
+        authMode: authMode,
+        revealedTitle: revealedTitle,
+      ),
+    );
+    if (confirm != true || !mounted) return;
+
+    bool success = false;
+    Object? error;
+    setState(() => _isDeleting = true);
+    try {
+      success = await widget.registry.forceDeleteVault(vault.id);
+      if (success) _wipeRevealedDetail(vault.id);
+    } catch (e) {
+      error = e;
+    } finally {
+      if (mounted) setState(() => _isDeleting = false);
+    }
+
+    if (!mounted) return;
+    final cancelled =
+        error is PlatformException && error.code == 'CANCELLED';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(success
+            ? 'Vault deleted'
+            : cancelled
+                ? 'Force delete cancelled'
+                : _platformError(error ?? '', 'Failed to force delete vault')),
+        backgroundColor: success
+            ? CyberpunkTheme.warning
+            : cancelled
+                ? CyberpunkTheme.surface
+                : CyberpunkTheme.error,
+      ),
+    );
   }
 
   Future<void> _exportVault(VaultInfo vault) async {
@@ -613,14 +656,16 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
   @override
   Widget build(BuildContext context) {
     return LoadingOverlay(
-      isLoading: _isCreating || _isImporting || _isExporting,
+      isLoading: _isCreating || _isImporting || _isExporting || _isDeleting,
       message: _isCreating
           ? 'Creating vault...'
           : _isImporting
               ? 'Importing vault...'
               : _isExporting
                   ? 'Exporting vault...'
-                  : 'Processing...',
+                  : _isDeleting
+                      ? 'Deleting vault...'
+                      : 'Processing...',
       progress: _isImporting
           ? _importProgress
           : _isExporting
@@ -731,9 +776,10 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
                 ),
                 child: FloatingActionButton.extended(
                   heroTag: 'create_btn',
-                  onPressed: (_isCreating || _isImporting || _isExporting)
-                      ? null
-                      : _createVault,
+                  onPressed:
+                      (_isCreating || _isImporting || _isExporting || _isDeleting)
+                          ? null
+                          : _createVault,
                   backgroundColor: CyberpunkTheme.neonGreen,
                   foregroundColor: CyberpunkTheme.background,
                   icon: const Icon(Icons.add),
@@ -897,7 +943,7 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
                 onHideDetail: () => _hideDetail(vault.id),
                 onEditTitle: () => _editTitle(vault),
                 onExport: () => _exportVault(vault),
-                onDelete: () => _deleteVault(vault),
+                onDelete: () => _deleteVault(vault, index),
               );
             },
           ),
@@ -941,24 +987,14 @@ class _VaultCard extends StatelessWidget {
     return 'Vault #${index + 1}';
   }
 
-  String _formatSize(int bytes) {
-    if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-  }
-
   String get displaySize {
-    if (isRevealed) return _formatSize(vault.sizeBytes);
+    if (isRevealed) return formatVaultBytes(vault.sizeBytes);
     return '•••••';
   }
 
   String get displayDate {
-    if (isRevealed) return _formatDate(vault.createdAt);
+    if (isRevealed) return formatVaultDate(vault.createdAt);
     return '••••••••';
-  }
-
-  String _formatDate(DateTime date) {
-    return '${date.day}/${date.month}/${date.year}';
   }
 
   @override

@@ -1,6 +1,7 @@
 package com.noleak.noleak
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.ContentResolver
 import android.content.Intent
 import android.graphics.Bitmap
@@ -50,6 +51,7 @@ import io.flutter.plugin.common.PluginRegistry
 import io.flutter.view.TextureRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
@@ -110,6 +112,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         private const val IMPORT_VAULT_WITH_TITLE_REQUEST = 1006
         private const val IMPORT_VAULT_FILE_REQUEST = 1007
         private const val PICK_VAULT_FILE_REQUEST = 1008
+        private const val CONFIRM_CREDENTIAL_DELETE_REQUEST = 1009
         private const val MAX_PASSPHRASE_BYTES = 1024
         private const val VAULT_IMPORT_RESERVE_BYTES = 256L * 1024 * 1024
         private const val VAULT_PROVIDER_IDLE_TIMEOUT_MS = 30_000
@@ -134,6 +137,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         val onSelected: suspend (LocalDocument) -> Any?
     )
     private var pendingPicker: PendingPicker? = null
+    private var pendingCredentialDelete: CompletableDeferred<Boolean>? = null
     private data class VaultExport(val path: String, val token: LongArray)
     private var pendingExport: VaultExport? = null
 
@@ -388,6 +392,8 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     }
     
     override fun onDetachedFromActivity() {
+        pendingCredentialDelete?.complete(false)
+        pendingCredentialDelete = null
         activity = null
     }
     
@@ -468,6 +474,8 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             "getVaultTitle" -> handleGetVaultTitle(call, result)
             "setVaultTitle" -> handleSetVaultTitle(call, result)
             "deleteVaultById" -> handleDeleteVaultById(call, result)
+            "getForceDeleteAuthMode" -> result.success(secureKeyManager.forceDeleteAuthMethod().wireName)
+            "forceDeleteVaultById" -> handleForceDeleteVaultById(call, result)
             "openVaultById" -> handleOpenVaultById(call, result)
             "exportVaultById" -> handleExportVaultById(call, result)
             else -> result.notImplemented()
@@ -1820,6 +1828,12 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (requestCode == CONFIRM_CREDENTIAL_DELETE_REQUEST) {
+            val deferred = pendingCredentialDelete
+            pendingCredentialDelete = null
+            deferred?.complete(resultCode == Activity.RESULT_OK)
+            return true
+        }
         val picker = pendingPicker?.takeIf { it.code == requestCode } ?: return false
         pendingPicker = null
         isAwaitingActivityResult = false
@@ -3115,10 +3129,139 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                     return@launchPasswordCheck
                 }
                 passwordRateLimiter.recordSuccess(limiterVaultId)
-                val success = vaultRegistry.deleteVault(vaultId)
+                val success = withContext(Dispatchers.IO) { vaultRegistry.deleteVault(vaultId) }
+                if (success) {
+                    passwordRateLimiter.recordSuccess(File(vaultPath).name)
+                    passwordRateLimiter.recordSuccess(vaultId)
+                }
                 result.success(success)
             } catch (e: Exception) {
                 reportVaultFailure(e, result, "DELETE_FAILED")
+            }
+        }
+    }
+
+    private suspend fun verifyOwnerForForceDelete(
+        host: FragmentActivity,
+        method: SecureKeyManager.ForceDeleteAuthMethod
+    ): Pair<String, String>? {
+        return when (method) {
+            SecureKeyManager.ForceDeleteAuthMethod.NONE -> null
+            SecureKeyManager.ForceDeleteAuthMethod.BIOMETRIC_STRONG -> {
+                suspendCancellableCoroutine { continuation ->
+                    secureKeyManager.authenticateForForceDelete(
+                        activity = host,
+                        method = method,
+                        onSuccess = {
+                            if (continuation.isActive) continuation.resumeWith(Result.success(null))
+                        },
+                        onError = { code, message ->
+                            if (continuation.isActive) {
+                                continuation.resumeWith(Result.success(code to message))
+                            }
+                        }
+                    )
+                }
+            }
+            SecureKeyManager.ForceDeleteAuthMethod.DEVICE_CREDENTIAL -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    suspendCancellableCoroutine { continuation ->
+                        secureKeyManager.authenticateForForceDelete(
+                            activity = host,
+                            method = method,
+                            onSuccess = {
+                                if (continuation.isActive) continuation.resumeWith(Result.success(null))
+                            },
+                            onError = { code, message ->
+                                if (continuation.isActive) {
+                                    continuation.resumeWith(Result.success(code to message))
+                                }
+                            }
+                        )
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val keyguard = host.getSystemService(android.content.Context.KEYGUARD_SERVICE) as? KeyguardManager
+                    @Suppress("DEPRECATION")
+                    val intent = keyguard?.createConfirmDeviceCredentialIntent(
+                        "Force Delete Vault",
+                        "Confirm with your device PIN, pattern, or password"
+                    ) ?: return "AUTH_FAILED" to "Device screen lock verification unavailable."
+                    val deferred = CompletableDeferred<Boolean>()
+                    pendingCredentialDelete = deferred
+                    try {
+                        @Suppress("DEPRECATION")
+                        host.startActivityForResult(intent, CONFIRM_CREDENTIAL_DELETE_REQUEST)
+                        if (deferred.await()) null else "CANCELLED" to "Force delete cancelled."
+                    } catch (e: Exception) {
+                        SecureLog.e("VaultPlugin", "Device credential prompt failed: ${e.javaClass.simpleName}")
+                        "AUTH_FAILED" to "Device screen lock verification unavailable."
+                    } finally {
+                        if (pendingCredentialDelete === deferred) pendingCredentialDelete = null
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleForceDeleteVaultById(call: MethodCall, result: MethodChannel.Result) {
+        val vaultId = call.argument<String>("vaultId")
+        if (vaultId == null) {
+            result.error("INVALID_ARGUMENT", "vaultId required", null)
+            return
+        }
+        if (!securityManager.isEnvironmentSecure()) {
+            result.error("ENV_BLOCKED", "Environment not supported", null)
+            return
+        }
+        val host = activity as? FragmentActivity
+        if (host == null || !KdfPrompt.inForeground(host)) {
+            result.error("NO_ACTIVITY", "No activity available", null)
+            return
+        }
+        val vaultPath = vaultRegistry.getVaultPath(vaultId)
+        if (vaultPath == null) {
+            result.error("NOT_FOUND", "Vault not found", null)
+            return
+        }
+
+        scope.launch {
+            val accepted = passwordRateLimiter.tryAttempt {
+                try {
+                    val method = secureKeyManager.forceDeleteAuthMethod()
+                    val failure = verifyOwnerForForceDelete(host, method)
+                    if (failure != null) {
+                        result.error(failure.first, failure.second, null)
+                        return@tryAttempt
+                    }
+                    if (!securityManager.isEnvironmentSecure()) {
+                        result.error("ENV_BLOCKED", "Environment not supported", null)
+                        return@tryAttempt
+                    }
+                    val activeHost = activity === host && !host.isFinishing && !host.isDestroyed
+                    val foregroundOk = method == SecureKeyManager.ForceDeleteAuthMethod.DEVICE_CREDENTIAL &&
+                        Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+                        || KdfPrompt.inForeground(host)
+                    if (!activeHost || !foregroundOk) {
+                        result.error("CANCELLED", "Force delete cancelled.", null)
+                        return@tryAttempt
+                    }
+                    if (vaultBridge.isVaultOpen()) {
+                        engine.interruptCopies()
+                        vaultBridge.closeVault()
+                    }
+                    val success = withContext(Dispatchers.IO) { vaultRegistry.deleteVault(vaultId) }
+                    if (success) {
+                        passwordRateLimiter.recordSuccess(File(vaultPath).name)
+                        passwordRateLimiter.recordSuccess(vaultId)
+                    }
+                    result.success(success)
+                } catch (e: Exception) {
+                    reportVaultFailure(e, result, "DELETE_FAILED")
+                }
+            }
+            if (!accepted) {
+                result.error("RATE_LIMITED", "Another vault operation is in progress", null)
             }
         }
     }

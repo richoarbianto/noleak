@@ -1,9 +1,26 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../theme/cyberpunk_theme.dart';
 
 const _brightRed = Color(0xffff7676);
+const _amber = Color(0xffffbb63);
 const _panel = Color(0xff141616);
+
+String formatVaultBytes(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  if (bytes < 1024 * 1024 * 1024) {
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+}
+
+String formatVaultDate(DateTime date) =>
+    '${date.day}/${date.month}/${date.year}';
+
+enum VaultDeleteAction { password, force }
 
 class VaultStorageDialog extends StatelessWidget {
   const VaultStorageDialog({
@@ -240,6 +257,362 @@ class VaultCleanupProgress extends StatelessWidget {
             ],
           ],
         ),
+      ),
+    );
+  }
+}
+
+class VaultDeleteDialog extends StatelessWidget {
+  const VaultDeleteDialog({
+    super.key,
+    required this.vaultLabel,
+    required this.sizeBytes,
+    required this.createdAt,
+    this.revealedTitle,
+  });
+
+  final String vaultLabel;
+  final int sizeBytes;
+  final DateTime createdAt;
+  final String? revealedTitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final title = (revealedTitle != null && revealedTitle!.isNotEmpty)
+        ? '$revealedTitle  ·  $vaultLabel'
+        : vaultLabel;
+    return Dialog(
+      backgroundColor: _panel,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 22),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(22),
+        side: const BorderSide(color: CyberpunkTheme.surfaceBorder),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 396),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(22),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const _StorageLabel(
+                icon: Icons.delete_outline,
+                color: _brightRed,
+                text: 'PERMANENT DELETION',
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Delete this vault?',
+                style: TextStyle(
+                  fontSize: 23,
+                  height: 1.15,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white,
+                ),
+              ),
+              const SizedBox(height: 16),
+              _VaultSummaryCard(
+                icon: Icons.lock_outline,
+                accent: _brightRed,
+                title: title,
+                subtitle:
+                    '${formatVaultBytes(sizeBytes)}  ·  Created ${formatVaultDate(createdAt)}',
+              ),
+              const SizedBox(height: 16),
+              const Text(
+                'Enter this vault\'s password to permanently delete all encrypted files. This cannot be undone.',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                'Existing backups outside this app stay unchanged.',
+                style: TextStyle(
+                  color: CyberpunkTheme.textSecondary,
+                  fontSize: 13,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 22),
+              FilledButton(
+                onPressed: () =>
+                    Navigator.pop(context, VaultDeleteAction.password),
+                style: FilledButton.styleFrom(
+                  backgroundColor: _brightRed,
+                  foregroundColor: Colors.black,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  minimumSize: const Size.fromHeight(48),
+                ),
+                child: const Text(
+                  'Delete with password',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+              const SizedBox(height: 4),
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text(
+                  'Cancel',
+                  style: TextStyle(color: CyberpunkTheme.textSecondary),
+                ),
+              ),
+              const Divider(
+                color: CyberpunkTheme.surfaceBorder,
+                height: 20,
+              ),
+              TextButton(
+                onPressed: () =>
+                    Navigator.pop(context, VaultDeleteAction.force),
+                style: TextButton.styleFrom(
+                  foregroundColor: _amber,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 10,
+                  ),
+                ),
+                child: const Text(
+                  "Forgot password or can't open? Force delete",
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class ForceDeleteVaultDialog extends StatefulWidget {
+  const ForceDeleteVaultDialog({
+    super.key,
+    required this.vaultLabel,
+    required this.sizeBytes,
+    required this.createdAt,
+    required this.authMode,
+    this.revealedTitle,
+    this.countdownSeconds = 5,
+  });
+
+  final String vaultLabel;
+  final int sizeBytes;
+  final DateTime createdAt;
+  final String authMode;
+  final String? revealedTitle;
+  final int countdownSeconds;
+
+  @override
+  State<ForceDeleteVaultDialog> createState() => _ForceDeleteVaultDialogState();
+}
+
+class _ForceDeleteVaultDialogState extends State<ForceDeleteVaultDialog> {
+  late int _remaining;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _remaining = widget.countdownSeconds;
+    if (_remaining > 0) {
+      _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+        if (!mounted) {
+          timer.cancel();
+          return;
+        }
+        setState(() {
+          _remaining--;
+          if (_remaining <= 0) {
+            _remaining = 0;
+            timer.cancel();
+          }
+        });
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  String get _verificationNotice => switch (widget.authMode) {
+        'biometric' =>
+          'Strong biometric verification is required before this vault is deleted.',
+        'device_credential' =>
+          'Your device PIN, pattern, or password is required before this vault is deleted.',
+        _ =>
+          'No biometric or screen lock is set on this device. Wait for the countdown to confirm permanent deletion.',
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final title = (widget.revealedTitle != null &&
+            widget.revealedTitle!.isNotEmpty)
+        ? '${widget.revealedTitle}  ·  ${widget.vaultLabel}'
+        : widget.vaultLabel;
+    final ready = _remaining <= 0;
+    return Dialog(
+      backgroundColor: _panel,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 22),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(22),
+        side: BorderSide(color: _brightRed.withOpacity(0.45)),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 396),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(22),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const _StorageLabel(
+                icon: Icons.warning_amber_rounded,
+                color: _amber,
+                text: 'FORCE DELETE VAULT',
+              ),
+              const SizedBox(height: 14),
+              Text(
+                'Force delete ${widget.vaultLabel}?',
+                style: const TextStyle(
+                  fontSize: 23,
+                  height: 1.15,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white,
+                ),
+              ),
+              const SizedBox(height: 16),
+              _VaultSummaryCard(
+                icon: Icons.folder_delete_outlined,
+                accent: _brightRed,
+                title: title,
+                subtitle:
+                    '${formatVaultBytes(widget.sizeBytes)}  ·  Created ${formatVaultDate(widget.createdAt)}',
+                borderColor: _brightRed.withOpacity(0.4),
+              ),
+              const SizedBox(height: 16),
+              const Text(
+                'All encrypted files in this vault will be permanently destroyed. Without a separate backup, nothing can be recovered.',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                _verificationNotice,
+                style: const TextStyle(
+                  color: _amber,
+                  fontSize: 13,
+                  height: 1.45,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              const SizedBox(height: 22),
+              FilledButton(
+                onPressed: ready ? () => Navigator.pop(context, true) : null,
+                style: FilledButton.styleFrom(
+                  backgroundColor: _brightRed,
+                  foregroundColor: Colors.black,
+                  disabledBackgroundColor: CyberpunkTheme.surfaceLight,
+                  disabledForegroundColor: CyberpunkTheme.textHint,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  minimumSize: const Size.fromHeight(48),
+                ),
+                child: Text(
+                  ready ? 'Force delete' : 'Force delete (${_remaining}s)',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 4),
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text(
+                  'Cancel',
+                  style: TextStyle(color: CyberpunkTheme.textSecondary),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _VaultSummaryCard extends StatelessWidget {
+  const _VaultSummaryCard({
+    required this.icon,
+    required this.accent,
+    required this.title,
+    required this.subtitle,
+    this.borderColor,
+  });
+
+  final IconData icon;
+  final Color accent;
+  final String title;
+  final String subtitle;
+  final Color? borderColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: CyberpunkTheme.surfaceLight,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: borderColor ?? CyberpunkTheme.surfaceBorder,
+        ),
+      ),
+      padding: const EdgeInsets.all(14),
+      child: Row(
+        children: [
+          Icon(icon, color: accent, size: 22),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  subtitle,
+                  style: const TextStyle(
+                    color: CyberpunkTheme.textSecondary,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

@@ -150,12 +150,22 @@ class VaultRegistry extends ChangeNotifier {
     );
   }
 
-  /// Delete a vault completely
+  /// Delete a vault completely (password-verified)
   Future<bool> deleteVault(String vaultId, Uint8List password) async {
     final success = await VaultChannel.deleteVault(
       vaultId: vaultId,
       password: password,
     );
+    if (success) {
+      _vaults.removeWhere((v) => v.id == vaultId);
+      notifyListeners();
+    }
+    return success;
+  }
+
+  /// Force-delete an unrecoverable vault using tiered device-owner verification
+  Future<bool> forceDeleteVault(String vaultId) async {
+    final success = await VaultChannel.forceDeleteVault(vaultId: vaultId);
     if (success) {
       _vaults.removeWhere((v) => v.id == vaultId);
       notifyListeners();

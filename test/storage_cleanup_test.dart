@@ -4,9 +4,11 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:noleak/screens/vault_dashboard_screen.dart';
 import 'package:noleak/screens/vault_home_screen.dart';
 import 'package:noleak/services/app_settings.dart';
 import 'package:noleak/services/transfer_progress_service.dart';
+import 'package:noleak/services/vault_registry.dart';
 import 'package:noleak/services/vault_state_manager.dart';
 import 'package:noleak/theme/cyberpunk_theme.dart';
 import 'package:noleak/widgets/vault_storage.dart';
@@ -57,6 +59,18 @@ void main() {
       VaultStorageDialog(threshold: 25, name: 'folder' * 40, folderCount: 100),
       const VaultStorageDialog(threshold: 25, name: 'Empty', folderCount: 0),
       const VaultStorageDialog(threshold: 25),
+      VaultDeleteDialog(
+        vaultLabel: 'Vault #2',
+        sizeBytes: 1503238553,
+        createdAt: DateTime(2026, 12, 24),
+      ),
+      ForceDeleteVaultDialog(
+        vaultLabel: 'Vault #2',
+        sizeBytes: 1503238553,
+        createdAt: DateTime(2026, 12, 24),
+        authMode: 'biometric',
+        countdownSeconds: 0,
+      ),
       SingleChildScrollView(
           child: VaultCleanupProgress(
         fraction: .9999,
@@ -250,5 +264,161 @@ void main() {
     expect(find.textContaining('retry any unfinished cleanup'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     vault.dispose();
+  });
+
+  testWidgets(
+      'force delete shows vault metadata, enforces 5s countdown, and deletes after native verification',
+      (tester) async {
+    final calls = <MethodCall>[];
+    final vaults = [
+      {
+        'id': 'v1',
+        'filename': 'vault_1.dat',
+        'createdAt': DateTime(2026, 1, 10).millisecondsSinceEpoch,
+        'sizeBytes': 2048,
+      },
+      {
+        'id': 'v2',
+        'filename': 'vault_2.dat',
+        'createdAt': DateTime(2026, 12, 24).millisecondsSinceEpoch,
+        'sizeBytes': 1610612736, // 1.50 GB
+      },
+    ];
+    final progressChannel =
+        const MethodChannel('com.noleak.vault/transfer_progress');
+    messenger.setMockMethodCallHandler(progressChannel, (_) async => null);
+    addTearDown(
+        () => messenger.setMockMethodCallHandler(progressChannel, null));
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      switch (call.method) {
+        case 'listVaults':
+          return vaults;
+        case 'getForceDeleteAuthMode':
+          return 'device_credential';
+        case 'forceDeleteVaultById':
+          expect(call.arguments['vaultId'], 'v2');
+          vaults.removeWhere((v) => v['id'] == 'v2');
+          return true;
+        default:
+          throw StateError('Unexpected call ${call.method}');
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final registry = VaultRegistry();
+    await tester.pumpWidget(MaterialApp(
+      theme: CyberpunkTheme.themeData,
+      home: VaultDashboardScreen(
+        registry: registry,
+        onUnlockVault: (_) {},
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Vault #1'), findsOneWidget);
+    expect(find.text('Vault #2'), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.more_vert).last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Delete this vault?'), findsOneWidget);
+    expect(find.text('Delete with password'), findsOneWidget);
+    expect(find.textContaining('1.50 GB'), findsOneWidget);
+    expect(find.textContaining('Created 24/12/2026'), findsOneWidget);
+
+    await tester.tap(find.text("Forgot password or can't open? Force delete"));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Force delete Vault #2?'), findsOneWidget);
+    expect(find.textContaining('1.50 GB'), findsOneWidget);
+    expect(find.textContaining('device PIN, pattern, or password'),
+        findsOneWidget);
+    expect(find.text('Force delete (5s)'), findsOneWidget);
+
+    await tester.tap(find.text('Force delete (5s)'));
+    await tester.pump();
+    expect(calls.where((c) => c.method == 'forceDeleteVaultById'), isEmpty);
+
+    await tester.pump(const Duration(seconds: 4));
+    expect(find.text('Force delete (1s)'), findsOneWidget);
+    await tester.tap(find.text('Force delete (1s)'));
+    await tester.pump();
+    expect(calls.where((c) => c.method == 'forceDeleteVaultById'), isEmpty);
+
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Force delete'), findsOneWidget);
+    await tester.tap(find.text('Force delete'));
+    await tester.pumpAndSettle();
+
+    expect(calls.where((c) => c.method == 'forceDeleteVaultById').length, 1);
+    expect(registry.vaults.map((v) => v.id), ['v1']);
+    expect(find.text('Vault deleted'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    registry.dispose();
+  });
+
+  testWidgets(
+      'force delete pragmatic no-lock notice and native cancellation leave vault intact',
+      (tester) async {
+    final vaults = [
+      {
+        'id': 'v1',
+        'filename': 'vault_1.dat',
+        'createdAt': DateTime(2026, 5, 1).millisecondsSinceEpoch,
+        'sizeBytes': 4096,
+      },
+    ];
+    final progressChannel =
+        const MethodChannel('com.noleak.vault/transfer_progress');
+    messenger.setMockMethodCallHandler(progressChannel, (_) async => null);
+    addTearDown(
+        () => messenger.setMockMethodCallHandler(progressChannel, null));
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'listVaults':
+          return vaults;
+        case 'getForceDeleteAuthMode':
+          return 'none';
+        case 'forceDeleteVaultById':
+          throw PlatformException(
+            code: 'CANCELLED',
+            message: 'Force delete cancelled.',
+          );
+        default:
+          throw StateError('Unexpected call ${call.method}');
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final registry = VaultRegistry();
+    await tester.pumpWidget(MaterialApp(
+      theme: CyberpunkTheme.themeData,
+      home: VaultDashboardScreen(
+        registry: registry,
+        onUnlockVault: (_) {},
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.more_vert).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text("Forgot password or can't open? Force delete"));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('No biometric or screen lock is set'),
+        findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.tap(find.text('Force delete'));
+    await tester.pumpAndSettle();
+
+    expect(registry.vaults.map((v) => v.id), ['v1']);
+    expect(find.text('Force delete cancelled'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    registry.dispose();
   });
 }

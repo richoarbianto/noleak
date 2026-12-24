@@ -1,7 +1,10 @@
 package com.noleak.noleak.vault
 
+import android.app.KeyguardManager
+import android.content.Context
 import androidx.test.platform.app.InstrumentationRegistry
 import com.noleak.noleak.security.PasswordRateLimiter
+import com.noleak.noleak.security.SecureKeyManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -267,6 +270,34 @@ class VaultStorageTest {
             if (id != null) assertTrue(registry.deleteVault(id))
             staged.delete()
         }
+    }
+
+    @Test fun forceDeleteTierAndCorruptVaultCleanupWorkEndToEnd() {
+        val keyManager = SecureKeyManager(context)
+        val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val expected = when {
+            keyManager.isBiometricAvailable() -> SecureKeyManager.ForceDeleteAuthMethod.BIOMETRIC_STRONG
+            keyguard.isDeviceSecure -> SecureKeyManager.ForceDeleteAuthMethod.DEVICE_CREDENTIAL
+            else -> SecureKeyManager.ForceDeleteAuthMethod.NONE
+        }
+        assertEquals(expected, keyManager.forceDeleteAuthMethod())
+
+        // Corrupt / unopenable vaults must still be removable with full local cleanup.
+        val registry = VaultRegistry.getInstance(context)
+        val staged = registry.createImportTempFile()
+        staged.writeBytes("corrupted-unopenable-vault-bytes".toByteArray())
+        val added = checkNotNull(registry.addImportedVault(staged.absolutePath))
+        val vaultPath = checkNotNull(registry.getVaultPath(added.id))
+        val vaultFile = File(vaultPath)
+        val tmpFile = File("$vaultPath.tmp").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val cleanupPrefs = context.getSharedPreferences("vault_cleanup", Context.MODE_PRIVATE)
+        assertTrue(cleanupPrefs.edit().putBoolean(vaultFile.name, true).commit())
+        assertTrue(engine.openAtPath(vaultPath, first).isFailure)
+        assertTrue(registry.deleteVault(added.id))
+        assertFalse(vaultFile.exists())
+        assertFalse(tmpFile.exists())
+        assertFalse(cleanupPrefs.contains(vaultFile.name))
+        assertNull(registry.getVaultPath(added.id))
     }
 
     @Test fun passwordChangeKeepsStreamedContentInPlace() {

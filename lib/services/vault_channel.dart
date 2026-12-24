@@ -531,7 +531,7 @@ class VaultChannel {
         false;
   }
 
-  /// Delete a vault completely
+  /// Delete a vault completely (password-verified)
   static Future<bool> deleteVault({
     required String vaultId,
     required Uint8List password,
@@ -539,6 +539,21 @@ class VaultChannel {
     return await _channel.invokeMethod<bool>('deleteVaultById', {
           'vaultId': vaultId,
           'password': password,
+        }) ??
+        false;
+  }
+
+  /// Query which device-owner verification tier native force-delete will enforce:
+  /// 'biometric', 'device_credential', or 'none'.
+  static Future<String> getForceDeleteAuthMode() async {
+    return await _channel.invokeMethod<String>('getForceDeleteAuthMode') ??
+        'biometric';
+  }
+
+  /// Force-delete an unrecoverable vault after native tiered owner verification.
+  static Future<bool> forceDeleteVault({required String vaultId}) async {
+    return await _channel.invokeMethod<bool>('forceDeleteVaultById', {
+          'vaultId': vaultId,
         }) ??
         false;
   }

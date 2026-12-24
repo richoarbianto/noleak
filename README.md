@@ -44,7 +44,7 @@ NoLeak has no cloud sync, remote account, server-side recovery, or passphrase re
 - Assign a private title to each vault.
 - Changing the passphrase rotates the master key and rewraps the existing file keys. File contents stay in place. Backups made before the change still require their original passphrase.
 - Export an encrypted vault after verifying the passphrase and confirming a fresh biometric prompt. Restoring the portable backup still requires the passphrase.
-- Delete a vault with password verification, rate limiting, best-effort overwrite, and registry cleanup.
+- Delete a vault with password verification, rate limiting, best-effort overwrite, and registry cleanup. If a vault passphrase is forgotten or the container can no longer be opened, the delete dialog offers a secondary **Force delete** flow that displays non-sensitive metadata (vault number, size, creation date), requires a 5-second countdown, and enforces tiered device-owner verification (strong biometric first, then device PIN/pattern/password, or countdown confirmation when no device lock is configured) without relaxing biometric-only unlock or export.
 - Show the encrypted container size for each vault on the dashboard.
 
 ### File and folder management
