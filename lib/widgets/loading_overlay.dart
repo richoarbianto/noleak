@@ -30,6 +30,7 @@ class LoadingOverlay extends StatelessWidget {
   final Widget child;
   final String? message;
   final double? progress;
+  final Widget? panel;
 
   const LoadingOverlay({
     super.key,
@@ -37,6 +38,7 @@ class LoadingOverlay extends StatelessWidget {
     required this.child,
     this.message,
     this.progress,
+    this.panel,
   });
 
   @override
@@ -54,7 +56,10 @@ class LoadingOverlay extends StatelessWidget {
             child: Container(
               color: Colors.black.withOpacity(0.7),
               child: Center(
-                child: Container(
+                child: panel != null
+                    ? SafeArea(child: SingleChildScrollView(
+                        padding: const EdgeInsets.all(18), child: panel))
+                    : Container(
                   padding: const EdgeInsets.all(24),
                   decoration: BoxDecoration(
                     color: CyberpunkTheme.surface,

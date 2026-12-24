@@ -34,7 +34,8 @@ class VaultStateManager extends ChangeNotifier {
   Timer? _idleTimer;
   Timer? _sessionTimer;
   bool _reauthInProgress = false;
-  bool _timersFrozen = false; // For freezing timers during import
+  bool _timersFrozen = false; // For freezing timers during import or cleanup
+  bool _allowBackgroundLock = false;
   String? _currentVaultId;
   String? _currentVaultTitle;
   final Map<String, String> _fileFolders = {};
@@ -234,23 +235,31 @@ class VaultStateManager extends ChangeNotifier {
     }
   }
 
-  /// Freeze session and idle timers (e.g., during file/folder import)
-  /// SECURITY: Timers are paused but will resume after import completes
-  void freezeTimers() {
-    if (_timersFrozen || _state != VaultState.unlocked) return;
+  /// Freeze session and idle timers (e.g., during file/folder import or cleanup)
+  /// SECURITY: Timers are paused but will resume after the operation completes.
+  /// Set [allowBackgroundLock] to keep background app locking active while
+  /// only pausing idle and session timers.
+  void freezeTimers({bool allowBackgroundLock = false}) {
+    if (_state != VaultState.unlocked) return;
+    if (_timersFrozen) {
+      if (!allowBackgroundLock) _allowBackgroundLock = false;
+      return;
+    }
     _timersFrozen = true;
-    SecureLogger.d('VaultStateManager', 'Freezing timers for import operation');
+    _allowBackgroundLock = allowBackgroundLock;
+    SecureLogger.d('VaultStateManager', 'Freezing timers for vault operation');
 
     _stopIdleTimer();
     _stopSessionTimer();
   }
 
-  /// Unfreeze and restart timers after import completes
+  /// Unfreeze and restart timers after import or cleanup completes
   void unfreezeTimers() {
     if (!_timersFrozen) return;
     _timersFrozen = false;
+    _allowBackgroundLock = false;
     SecureLogger.d(
-        'VaultStateManager', 'Unfreezing timers after import operation');
+        'VaultStateManager', 'Unfreezing timers after vault operation');
 
     if (_state == VaultState.unlocked) {
       _updateActivity();
@@ -291,6 +300,8 @@ class VaultStateManager extends ChangeNotifier {
 
   /// Lock the vault
   Future<void> lockVault() async {
+    _timersFrozen = false;
+    _allowBackgroundLock = false;
     _stopIdleTimer();
     _stopSessionTimer();
     _state = VaultState.locked;
@@ -426,79 +437,64 @@ class VaultStateManager extends ChangeNotifier {
     _safeNotify();
   }
 
-  /// Delete a folder and all its contents (files and subfolders)
-  /// SECURITY: All files are securely deleted via VaultChannel.deleteFile
-  /// which performs secure zeroization before deletion
-  Future<int> deleteFolder(String folderPath) async {
-    SecureLogger.d(
-        'VaultStateManager', 'deleteFolder: starting deletion of $folderPath');
-    final normalized = _normalizeFolderPath(folderPath);
-    if (normalized.isEmpty) {
-      SecureLogger.e('VaultStateManager',
-          'deleteFolder: invalid folder path (empty after normalization)');
-      throw Exception('Invalid folder path');
+  /// Remove one file or an entire subtree, including its nested files.
+  /// Publish the new list before waiting for the separate storage rewrite.
+  Future<({int count, bool ready, bool metadataSaved})> deleteSelection({
+    VaultEntry? file,
+    String? folder,
+  }) async {
+    if (isLocked || (file == null) == (folder == null)) {
+      throw StateError('Invalid deletion');
     }
-
-    if (!_folders.contains(normalized)) {
-      SecureLogger.e('VaultStateManager',
-          'deleteFolder: folder does not exist: $normalized');
-      throw Exception('Folder does not exist');
+    final vault = currentVaultId;
+    final path = folder == null ? null : _normalizeFolderPath(folder);
+    if (path != null && (path.isEmpty || !_folders.contains(path))) {
+      throw StateError('Folder not found');
     }
-
-    SecureLogger.d(
-        'VaultStateManager', 'deleteFolder: deleting folder: $normalized');
-
-    int deletedCount = 0;
-
-    // Find all files in this folder and subfolders
-    final filesToDelete = <String, List<int>>{};
+    bool inFolder(String location) =>
+        path != null && (location == path || location.startsWith('$path/'));
+    final keys = <String>{};
+    final ids = <List<int>>[];
     for (final entry in _entries) {
-      final fileFolder = _fileFolders[_fileIdToHex(entry.fileId)] ?? '';
-      // Check if file is in this folder or any subfolder
-      if (fileFolder == normalized || fileFolder.startsWith('$normalized/')) {
-        filesToDelete[_fileIdToHex(entry.fileId)] = entry.fileId;
+      final key = _fileIdToHex(entry.fileId);
+      if (file != null ? key == _fileIdToHex(file.fileId) : inFolder(_fileFolders[key] ?? '')) {
+        keys.add(key);
+        ids.add(entry.fileId);
       }
     }
-    SecureLogger.d('VaultStateManager',
-        'deleteFolder: found ${filesToDelete.length} files to delete');
-
-    // Delete all files in the folder
-    for (final entry in filesToDelete.entries) {
-      try {
-        SecureLogger.d('VaultStateManager',
-            'deleteFolder: deleting file ${entry.key.substring(0, 8)}...');
-        await VaultChannel.deleteFile(entry.value);
-        _fileFolders.remove(entry.key);
-        _entries.removeWhere((e) => _fileIdToHex(e.fileId) == entry.key);
-        deletedCount++;
-        SecureLogger.d('VaultStateManager',
-            'deleteFolder: deleted file ${entry.key.substring(0, 8)}...');
-      } catch (e) {
-        SecureLogger.e(
-            'VaultStateManager',
-            'deleteFolder: failed to delete file ${entry.key.substring(0, 8)}...',
-            e);
-        // Continue deleting other files even if one fails
-      }
+    if (file != null && ids.isEmpty) throw StateError('File not found');
+    final ready = ids.isEmpty || await VaultChannel.deleteSelection(vault, ids);
+    if (isLocked || currentVaultId != vault) {
+      return (count: ids.length, ready: false, metadataSaved: false);
     }
-
-    // Remove this folder and all subfolders from the folder set
-    final foldersToRemove = _folders
-        .where((f) => f == normalized || f.startsWith('$normalized/'))
-        .toList();
-    SecureLogger.d('VaultStateManager',
-        'deleteFolder: removing ${foldersToRemove.length} folders: $foldersToRemove');
-    for (final folder in foldersToRemove) {
-      _folders.remove(folder);
-    }
-
-    // Persist changes
-    await _persistFolderMap();
+    _entries.removeWhere((entry) => keys.contains(_fileIdToHex(entry.fileId)));
+    final changed = path != null || keys.any(_fileFolders.containsKey);
+    _fileFolders.removeWhere((key, _) => keys.contains(key));
+    if (path != null) _folders.removeWhere(inFolder);
     notifyListeners();
+    if (ready && changed) {
+      try {
+        await _persistFolderMap();
+      } catch (_) {
+        // A committed deletion cannot be rolled back by a folder map error.
+        if (ids.isEmpty) {
+          if (!isLocked && currentVaultId == vault) await refreshEntries();
+          rethrow;
+        }
+        return (count: ids.length, ready: ready, metadataSaved: false);
+      }
+    }
+    return (count: ids.length, ready: ready, metadataSaved: ready);
+  }
 
-    SecureLogger.d('VaultStateManager',
-        'deleteFolder: completed, deleted $deletedCount files');
-    return deletedCount;
+  Future<String> cleanStorage(int request, {bool manual = false}) async {
+    if (isLocked) throw StateError('Vault locked');
+    return VaultChannel.compactVault(
+      currentVaultId,
+      AppSettings.instance.cleanupPercent,
+      manual: manual,
+      request: request,
+    );
   }
 
   /// Rename a folder
@@ -635,21 +631,6 @@ class VaultStateManager extends ChangeNotifier {
 
     // IMPORTANT: Notify listeners so UI updates to show new folders
     notifyListeners();
-  }
-
-  Future<void> removeFileFromFolderMap(List<int> fileId) async {
-    final hexId = _fileIdToHex(fileId);
-    SecureLogger.d('VaultStateManager',
-        'removeFileFromFolderMap: removing file ${hexId.substring(0, 8)}...');
-    final removed = _fileFolders.remove(hexId) != null;
-    SecureLogger.d(
-        'VaultStateManager', 'removeFileFromFolderMap: removed=$removed');
-    if (removed) {
-      await _persistFolderMap();
-      SecureLogger.d(
-          'VaultStateManager', 'removeFileFromFolderMap: folder map persisted');
-      notifyListeners();
-    }
   }
 
   Future<void> _loadFolderMap(List<VaultEntry> allEntries) async {
@@ -982,8 +963,10 @@ class VaultStateManager extends ChangeNotifier {
 
   /// Handle app lifecycle change
   void onAppLifecycleChange(bool isBackground) {
-    // Don't auto-lock if timers are frozen (during import operations)
-    if (isBackground && _state == VaultState.unlocked && !_timersFrozen) {
+    // Don't auto-lock if timers are frozen for SAF picker, unless background lock is allowed.
+    if (isBackground &&
+        _state == VaultState.unlocked &&
+        (!_timersFrozen || _allowBackgroundLock)) {
       lockVault();
     } else if (!isBackground && _state == VaultState.unlocked) {
       _reconcileNativeVaultState();

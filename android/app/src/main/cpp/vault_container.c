@@ -9,6 +9,7 @@
 
 #include "vault_engine.h"
 #include "third_party/zxcvbn/zxcvbn.h"
+#include "passphrase_id.h"
 #include <android/log.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -267,6 +268,10 @@ static int read_all_at(int fd, void *buffer, size_t len, uint64_t offset) {
   return VAULT_OK;
 }
 
+static int io_error(int err) {
+  return (err == ENOSPC || err == EDQUOT) ? VAULT_ERR_NO_SPACE : VAULT_ERR_IO;
+}
+
 static int write_all(int fd, const void *buffer, size_t len) {
   const uint8_t *cursor = (const uint8_t *)buffer;
   while (len > 0) {
@@ -274,7 +279,7 @@ static int write_all(int fd, const void *buffer, size_t len) {
     if (n < 0 && errno == EINTR)
       continue;
     if (n <= 0)
-      return VAULT_ERR_IO;
+      return n < 0 ? io_error(errno) : VAULT_ERR_IO;
     cursor += n;
     len -= (size_t)n;
   }
@@ -289,7 +294,7 @@ static int write_all_at(int fd, const void *buffer, size_t len,
     if (n < 0 && errno == EINTR)
       continue;
     if (n <= 0)
-      return VAULT_ERR_IO;
+      return n < 0 ? io_error(errno) : VAULT_ERR_IO;
     cursor += n;
     len -= (size_t)n;
     offset += (uint64_t)n;
@@ -1217,20 +1222,38 @@ static int seal_root(const char *path, const vault_log_slot_t *root) {
   return vault_checkpoint(path, g_vault.root_digest, SEAL_ROOT);
 }
 
-static void log_refresh_metrics(void) {
-  uint64_t used = log_header_size() + g_vault.index_length;
-  for (uint32_t i = 0; i < g_vault.entry_count; i++) {
+// Only space that a rewrite can actually reclaim counts. Padding is retained.
+static int compact_size(uint64_t *size_out) {
+  size_t index_size;
+  int result = calculate_index_plaintext_size(g_vault.entries,
+                                              g_vault.entry_count, &index_size);
+  if (result != VAULT_OK)
+    return result;
+  size_t pad = log_padding(index_size + INDEX_OVERHEAD);
+  if (pad > VAULT_MAX_INDEX_BYTES - index_size)
+    pad = 0;
+  uint64_t required = log_header_size() + index_size + INDEX_OVERHEAD + pad;
+  for (uint32_t i = 0; i < g_vault.entry_count; ++i) {
     const vault_entry_t *entry = &g_vault.entries[i];
-    if (entry->chunk_count > 0) {
-      for (uint32_t c = 0; c < entry->chunk_count; c++)
-        used += entry->chunks[c].length;
-    } else {
-      used += entry->data_length;
-    }
+    uint64_t overhead = entry->chunk_count
+                            ? (uint64_t)entry->chunk_count * VAULT_TAG_LEN
+                            : VAULT_NONCE_LEN + VAULT_TAG_LEN;
+    if (entry->size > INT64_MAX - overhead)
+      return VAULT_ERR_CORRUPTED;
+    uint64_t size = entry->size + overhead;
+    if (required > INT64_MAX - size || required + size > INT64_MAX - log_padding(size))
+      return VAULT_ERR_CORRUPTED;
+    required += size + log_padding(size);
   }
+  *size_out = required;
+  return VAULT_OK;
+}
+
+static void log_refresh_metrics(void) {
+  uint64_t used;
   g_vault.total_size = g_vault.committed_size;
-  g_vault.free_space =
-      g_vault.committed_size > used ? g_vault.committed_size - used : 0;
+  g_vault.free_space = compact_size(&used) == VAULT_OK && used < g_vault.total_size
+                           ? g_vault.total_size - used : 0;
 }
 
 static void free_entries_array(vault_entry_t *entries, uint32_t count) {
@@ -1297,9 +1320,7 @@ int vault_new_passphrase_rating(const uint8_t *pass, size_t len) {
       estimate[n++] = (char)(0x80 | (value & 0x7f));
     }
   }
-  const char *context[] = {"noleak", "vault", "android", "katasandi",
-                           "sandi", "rahasia", "indonesia", NULL};
-  double bits = ZxcvbnMatch(estimate, context, NULL);
+  double bits = ZxcvbnMatch(estimate, indonesian_context, NULL);
   sodium_memzero(estimate, sizeof(estimate));
   // Local policy cutoffs, not measured entropy or a time-to-crack promise.
   if (bits >= 60.0)
@@ -2059,8 +2080,19 @@ void vault_interrupt_copies(int interrupt) {
   atomic_store(&interrupt_copies, interrupt);
 }
 
+typedef struct {
+  vault_progress_fn notify;
+  void *context;
+  uint64_t total;
+} compact_progress_t;
+
+static void report_copy(const compact_progress_t *progress, uint64_t done) {
+  if (progress->notify)
+    progress->notify(progress->context, done, progress->total);
+}
+
 static int copy_verified_entry(int src, int dst, vault_entry_t *entry,
-                               uint64_t *end) {
+                               uint64_t *end, const compact_progress_t *progress) {
   vault_aad_t aad = {0};
   memcpy(aad.vault_id, g_vault.vault_id, VAULT_ID_LEN);
   memcpy(aad.file_id, entry->file_id, VAULT_ID_LEN);
@@ -2108,8 +2140,14 @@ static int copy_verified_entry(int src, int dst, vault_entry_t *entry,
     vault_zeroize(plain, capacity);
     free(plain);
     plain = NULL;
-    if (write_all(dst, blob, bytes) != VAULT_OK ||
-        verify_bytes(dst, *end, blob, bytes) != VAULT_OK) {
+    if (atomic_load(&interrupt_copies)) {
+      result = VAULT_ERR_NOT_OPEN;
+      goto cleanup;
+    }
+    result = write_all(dst, blob, bytes);
+    if (result != VAULT_OK)
+      goto cleanup;
+    if (verify_bytes(dst, *end, blob, bytes) != VAULT_OK) {
       result = VAULT_ERR_IO;
       goto cleanup;
     }
@@ -2117,6 +2155,8 @@ static int copy_verified_entry(int src, int dst, vault_entry_t *entry,
     blob = NULL;
     *offset = *end;
     *end += bytes;
+    // The header is reserved until the root and checkpoint are durable.
+    report_copy(progress, *end - log_header_size());
     remaining -= actual;
   }
   result = remaining ? VAULT_ERR_CORRUPTED : pad_payload(dst, start, end);
@@ -2128,36 +2168,18 @@ cleanup:
   return result;
 }
 
-static int check_copy_space(int fd) {
+static int check_copy_space(int fd, uint64_t required) {
   struct statvfs storage;
-  size_t index_size;
   if (fstatvfs(fd, &storage) != 0 || !storage.f_frsize)
     return VAULT_ERR_IO;
-  int result = calculate_index_plaintext_size(g_vault.entries,
-                                              g_vault.entry_count, &index_size);
-  if (result != VAULT_OK)
-    return result;
-  uint64_t required =
-      log_header_size() + index_size + INDEX_OVERHEAD + LOG_BUCKET;
-  for (uint32_t i = 0; i < g_vault.entry_count; ++i) {
-    const vault_entry_t *entry = &g_vault.entries[i];
-    uint64_t overhead = entry->chunk_count
-                            ? (uint64_t)entry->chunk_count * VAULT_TAG_LEN
-                            : VAULT_NONCE_LEN + VAULT_TAG_LEN;
-    if (entry->size > INT64_MAX - overhead)
-      return VAULT_ERR_CORRUPTED;
-    uint64_t size = entry->size + overhead;
-    if (required > UINT64_MAX - size - LOG_BUCKET)
-      return VAULT_ERR_CORRUPTED;
-    required += size + log_padding(size);
-  }
   return required / storage.f_frsize < storage.f_bavail ? VAULT_OK
                                                         : VAULT_ERR_NO_SPACE;
 }
 
 // All rewrites operate on a sibling encrypted file. Export uses a unique
 // destination and never modifies the open session or its local checkpoint.
-static int rewrite_log(const char *path, int snapshot) {
+static int rewrite_log(const char *path, int snapshot,
+                       vault_progress_fn notify, void *context) {
   const uint8_t *master = g_vault.master_key;
   if (!path || !g_vault.is_open)
     return VAULT_ERR_INVALID_PARAM;
@@ -2182,7 +2204,11 @@ static int rewrite_log(const char *path, int snapshot) {
     goto cleanup;
   }
 
-  result = check_copy_space(fd_in);
+  compact_progress_t progress = {notify, context, 0};
+  result = compact_size(&progress.total);
+  if (result != VAULT_OK)
+    goto cleanup;
+  result = check_copy_space(fd_in, progress.total);
   if (result != VAULT_OK)
     goto cleanup;
   size_t path_len = strlen(path);
@@ -2208,11 +2234,17 @@ static int rewrite_log(const char *path, int snapshot) {
   if (result != VAULT_OK)
     goto cleanup;
 
+  report_copy(&progress, 0);
   uint64_t output_offset = log_header_size();
   for (uint32_t i = 0; i < g_vault.entry_count; i++) {
-    result = copy_verified_entry(fd_in, fd_out, &entries[i], &output_offset);
+    result = copy_verified_entry(fd_in, fd_out, &entries[i], &output_offset,
+                                 &progress);
     if (result != VAULT_OK)
       goto cleanup;
+  }
+  if (atomic_load(&interrupt_copies)) {
+    result = VAULT_ERR_NOT_OPEN;
+    goto cleanup;
   }
 
   const uint64_t sequence = initial_sequence();
@@ -2234,7 +2266,7 @@ static int rewrite_log(const char *path, int snapshot) {
   uint64_t committed_size = index_offset + index_record_len;
 
   if (fsync(fd_out) != 0) {
-    result = VAULT_ERR_IO;
+    result = io_error(errno);
     goto cleanup;
   }
 
@@ -2249,8 +2281,10 @@ static int rewrite_log(const char *path, int snapshot) {
   result = log_write_slot(fd_out, 0, &root);
   if (result == VAULT_OK)
     result = log_write_slot(fd_out, 1, &root);
-  if (result != VAULT_OK || fsync(fd_out) != 0) {
-    result = VAULT_ERR_IO;
+  if (result != VAULT_OK)
+    goto cleanup;
+  if (fsync(fd_out) != 0) {
+    result = io_error(errno);
     goto cleanup;
   }
 
@@ -2258,7 +2292,8 @@ static int rewrite_log(const char *path, int snapshot) {
   vault_log_slot_t checked_root;
   int pending;
   struct stat st;
-  if (fstat(fd_out, &st) || (uint64_t)st.st_size != committed_size ||
+  if (committed_size != progress.total || fstat(fd_out, &st) ||
+      (uint64_t)st.st_size != committed_size ||
       log_read_super(fd_out, &checked_super) != VAULT_OK ||
       log_inspect_slots(fd_out, &checked_super, committed_size, &checked_root,
                         &pending) != VAULT_OK ||
@@ -2269,10 +2304,11 @@ static int rewrite_log(const char *path, int snapshot) {
     result = VAULT_ERR_IO;
     goto cleanup;
   }
+  report_copy(&progress, committed_size - log_header_size());
   int close_result = close(fd_out);
   fd_out = -1;
   if (close_result != 0) {
-    result = VAULT_ERR_IO;
+    result = io_error(errno);
     goto cleanup;
   }
   close(fd_in);
@@ -2285,6 +2321,10 @@ static int rewrite_log(const char *path, int snapshot) {
     result = checkpoint_root(path, &root, STAGE_ROOT);
     if (result != VAULT_OK)
       goto cleanup;
+  }
+  if (atomic_load(&interrupt_copies)) {
+    result = VAULT_ERR_NOT_OPEN;
+    goto cleanup;
   }
   if (rename(temp_path, path) != 0) {
     result = VAULT_ERR_IO;
@@ -2307,6 +2347,8 @@ static int rewrite_log(const char *path, int snapshot) {
   g_vault.index_length = index_record_len;
   g_vault.active_root_slot = 0;
   log_refresh_metrics();
+  if (result == VAULT_OK)
+    report_copy(&progress, committed_size);
 
 cleanup:
   if (fd_in >= 0)
@@ -2328,7 +2370,7 @@ cleanup:
 }
 
 static int migrate_active_to_log(const char *path) {
-  return rewrite_log(path, 0);
+  return rewrite_log(path, 0, NULL, NULL);
 }
 
 int vault_clean_snapshot(const char *destination) {
@@ -2336,15 +2378,29 @@ int vault_clean_snapshot(const char *destination) {
     return VAULT_ERR_INVALID_PARAM;
   if (!vault_ready())
     return VAULT_ERR_STATE_MISMATCH;
-  return rewrite_log(destination, 1);
+  return rewrite_log(destination, 1, NULL, NULL);
 }
 
-int vault_compact_storage(void) {
+int vault_compact_at(unsigned threshold, vault_progress_fn progress, void *context) {
+  if (threshold > 100)
+    return VAULT_ERR_INVALID_PARAM;
   if (!g_vault.is_open || !g_vault.path)
     return VAULT_ERR_NOT_OPEN;
   if (!vault_ready())
     return VAULT_ERR_STATE_MISMATCH;
-  return migrate_active_to_log(g_vault.path);
+  if (threshold) {
+    // ceil(total * threshold / 100), without overflowing on large vaults.
+    uint64_t total = g_vault.total_size;
+    uint64_t minimum = total / 100 * threshold +
+                       ((total % 100) * threshold + 99) / 100;
+    if (!total || g_vault.free_space < minimum)
+      return VAULT_COMPACT_SKIPPED;
+  }
+  return rewrite_log(g_vault.path, 0, progress, context);
+}
+
+int vault_compact_storage(void) {
+  return vault_compact_at(0, NULL, NULL);
 }
 
 // Read and decrypt index
@@ -2433,8 +2489,12 @@ static int publish_root(int fd, uint32_t next, const vault_log_slot_t *root) {
   if (result != VAULT_OK)
     return result;
   uint64_t first = sizeof(vault_log_super_t);
-  if (log_write_slot(fd, next, root) != VAULT_OK || fsync(fd) != 0 ||
-      verify_bytes(fd, first + next * sizeof(*root), (const uint8_t *)root,
+  result = log_write_slot(fd, next, root);
+  if (result != VAULT_OK)
+    return result;
+  if (fsync(fd) != 0)
+    return io_error(errno);
+  if (verify_bytes(fd, first + next * sizeof(*root), (const uint8_t *)root,
                    sizeof(*root)) != VAULT_OK)
     return VAULT_ERR_IO;
   int mirrored = log_write_slot(fd, 1 - next, root) == VAULT_OK &&
@@ -2511,9 +2571,14 @@ static int log_commit_index(const uint8_t *new_master, const uint8_t *salt,
   }
   uint64_t index_offset = g_vault.committed_size;
   result = write_all(fd, index_record, index_record_len);
-  if (result != VAULT_OK || fsync(fd) != 0 ||
-      verify_bytes(fd, index_offset, index_record, index_record_len) !=
-          VAULT_OK) {
+  if (result != VAULT_OK)
+    goto cleanup;
+  if (fsync(fd) != 0) {
+    result = io_error(errno);
+    goto cleanup;
+  }
+  if (verify_bytes(fd, index_offset, index_record, index_record_len) !=
+      VAULT_OK) {
     result = VAULT_ERR_IO;
     goto cleanup;
   }
@@ -2822,8 +2887,13 @@ static int log_append_entry(const vault_entry_t *new_entry,
     goto cleanup;
   uint64_t index_offset = output_offset;
   result = write_all(fd, index_record, index_record_len);
-  if (result != VAULT_OK || fsync(fd) != 0 ||
-      verify_bytes(fd, index_offset, index_record, index_record_len) != VAULT_OK) {
+  if (result != VAULT_OK)
+    goto cleanup;
+  if (fsync(fd) != 0) {
+    result = io_error(errno);
+    goto cleanup;
+  }
+  if (verify_bytes(fd, index_offset, index_record, index_record_len) != VAULT_OK) {
     result = VAULT_ERR_IO;
     goto cleanup;
   }

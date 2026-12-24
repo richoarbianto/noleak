@@ -13,6 +13,21 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// on app startup. The manager implements [ChangeNotifier] to
 /// allow UI components to react to setting changes.
 class AppSettings extends ChangeNotifier {
+  static const _cleanupKey = 'cleanup_percent';
+  static const cleanupOptions = [10, 15, 20, 25, 30, 40, 50, 75];
+  int _cleanupPercent = 25;
+  int get cleanupPercent => _cleanupPercent;
+
+  Future<void> setCleanupPercent(int value) async {
+    if (!cleanupOptions.contains(value) || value == _cleanupPercent) return;
+    final prefs = await SharedPreferences.getInstance();
+    if (!await prefs.setInt(_cleanupKey, value)) {
+      throw StateError('Cannot save cleanup threshold');
+    }
+    _cleanupPercent = value;
+    notifyListeners();
+  }
+
   static const String _keyAppLockEnabled = 'app_lock_biometric_enabled';
   static const String _keyIdleTimeoutSeconds = 'idle_timeout_seconds';
   static const String _keySessionLimitMinutes = 'session_limit_minutes';
@@ -46,6 +61,8 @@ class AppSettings extends ChangeNotifier {
     
     try {
       final prefs = await SharedPreferences.getInstance();
+      final percent = prefs.getInt(_cleanupKey);
+      _cleanupPercent = cleanupOptions.contains(percent) ? percent! : 25;
       _appLockEnabled = prefs.getBool(_keyAppLockEnabled) ?? false;
       _idleTimeoutSeconds = prefs.getInt(_keyIdleTimeoutSeconds) ?? _idleTimeoutSeconds;
       if (!idleTimeoutOptions.contains(_idleTimeoutSeconds)) {

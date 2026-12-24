@@ -17,7 +17,7 @@
 /// - Auto-lock on idle (configurable timeout)
 /// - Session limit requiring re-authentication
 /// - Timer freezing during file operations
-/// - Secure file deletion with zeroization
+/// - Index deletion followed by verified storage cleanup
 
 import 'dart:async';
 import 'package:flutter/material.dart';
@@ -33,6 +33,7 @@ import '../theme/cyberpunk_theme.dart';
 import '../widgets/cyber_text_field.dart';
 import '../widgets/cyber_button.dart';
 import '../widgets/loading_overlay.dart';
+import '../widgets/vault_storage.dart';
 import '../widgets/password_strength_meter.dart';
 import '../utils/secure_logger.dart';
 import '../utils/secure_passphrase.dart';
@@ -65,6 +66,9 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
   bool _isImporting = false;
   bool _isExporting = false;
   bool _isVaultOp = false;
+  static int _nextCleanup = 0;
+  int? _cleanupRequest;
+  double? _cleanupProgress;
   double? _importProgress;
   double? _exportProgress;
   List<int>? _activeImportId;
@@ -102,6 +106,12 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
     _transferProgressService.initialize();
     _transferProgressSub =
         _transferProgressService.progressStream.listen((progress) {
+      if (_cleanupRequest != null && progress.operation == 'compact_$_cleanupRequest') {
+        if (mounted && progress.totalBytes > 0) {
+          setState(() => _cleanupProgress = progress.cleanupFraction);
+        }
+        return;
+      }
       if (!_isExporting) return;
       if (progress.operation != 'export_vault' &&
           progress.operation != 'export_file') return;
@@ -110,6 +120,9 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
           _exportProgress = progress.normalized;
         });
       }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _updateStorage();
     });
   }
 
@@ -982,75 +995,112 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
     }
   }
 
-  Future<void> _deleteFile(VaultEntry entry) async {
-    SecureLogger.d(
-        'VaultHomeScreen', '_deleteFile: starting deletion of ${entry.name}');
-    final confirm = await showDialog<bool>(
+  Future<void> _confirmStorage({VaultEntry? file, String? folder}) async {
+    widget.stateManager.recordActivity();
+    final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: CyberpunkTheme.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: CyberpunkTheme.error.withOpacity(0.3)),
-        ),
-        title: const Text(
-          'DELETE FILE',
-          style: TextStyle(color: CyberpunkTheme.error, letterSpacing: 2),
-        ),
-        content: Text(
-          'Are you sure you want to delete "${entry.name}"?\n\nThis action cannot be undone.',
-          style: const TextStyle(color: CyberpunkTheme.textSecondary),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel',
-                style: TextStyle(color: CyberpunkTheme.textSecondary)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            style: TextButton.styleFrom(foregroundColor: CyberpunkTheme.error),
-            child: const Text('DELETE'),
-          ),
-        ],
+      builder: (_) => VaultStorageDialog(
+        name: file?.name ?? folder?.split('/').last,
+        folderCount: folder == null ? null : widget.stateManager.getFileCountInFolderRecursive(folder),
+        threshold: AppSettings.instance.cleanupPercent,
       ),
     );
+    if (confirmed == true && mounted) {
+      widget.stateManager.recordActivity();
+      await _updateStorage(file: file, folder: folder, manual: file == null && folder == null);
+    }
+  }
 
-    if (confirm == true) {
-      SecureLogger.d('VaultHomeScreen', '_deleteFile: user confirmed deletion');
-      setState(() => _isVaultOp = true);
-      try {
-        SecureLogger.d(
-            'VaultHomeScreen', '_deleteFile: calling VaultChannel.deleteFile');
-        await VaultChannel.deleteFile(entry.fileId);
-        SecureLogger.d(
-            'VaultHomeScreen', '_deleteFile: calling removeFileFromFolderMap');
-        await widget.stateManager.removeFileFromFolderMap(entry.fileId);
-        SecureLogger.d(
-            'VaultHomeScreen', '_deleteFile: calling refreshEntriesOnly');
-        await widget.stateManager.refreshEntriesOnly();
-        SecureLogger.d(
-            'VaultHomeScreen', '_deleteFile: deletion completed successfully');
-
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Deleted: ${entry.name}'),
-              backgroundColor: CyberpunkTheme.warning,
-            ),
-          );
+  // One cleanup request per completed user action. Internal folder-map
+  // replacement and title housekeeping never schedule their own rewrites.
+  Future<void> _updateStorage({VaultEntry? file, String? folder, bool manual = false}) async {
+    final manager = widget.stateManager;
+    if (_isVaultOp || _isImporting || _isExporting || manager.isLocked) return;
+    final vaultId = manager.currentVaultId;
+    final messenger = ScaffoldMessenger.of(context);
+    bool active() => mounted && !manager.isLocked && manager.currentVaultId == vaultId;
+    final deleting = file != null || folder != null;
+    String? message;
+    var failed = false;
+    var committed = false;
+    var finished = false;
+    manager.freezeTimers(allowBackgroundLock: true);
+    setState(() {
+      _isVaultOp = true;
+      if (manual) _cleanupProgress = 0;
+    });
+    try {
+      if (deleting) {
+        final result = await manager.deleteSelection(file: file, folder: folder);
+        committed = true;
+        if (!active()) return;
+        message = file != null
+            ? 'File deleted.'
+            : result.count == 0
+                ? 'Folder deleted.'
+                : 'Folder and ${result.count} ${result.count == 1 ? 'file' : 'files'} deleted.';
+        if (!result.ready) {
+          failed = true;
+          message = '$message Cleanup pending. Reopen the vault to retry.';
+          return;
         }
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Delete failed: $e'),
-              backgroundColor: CyberpunkTheme.error,
-            ),
-          );
+        if (!result.metadataSaved) {
+          failed = true;
+          message = '$message Folder details could not be saved.';
         }
-      } finally {
-        if (mounted) setState(() => _isVaultOp = false);
+      }
+      final request = ++_nextCleanup;
+      _cleanupRequest = request;
+      final status = await manager.cleanStorage(request, manual: manual);
+      finished = status == 'cleaned' || status == 'idle' || status == 'below';
+      if (!active()) return;
+      if (status == 'cleaned') {
+        _cleanupRequest = null;
+        setState(() => _cleanupProgress = 1);
+        await WidgetsBinding.instance.endOfFrame;
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        message = message == null ? 'Vault cleanup complete.' : '$message Cleanup complete.';
+      } else if (status == 'below' && committed) {
+        message = '$message Below the ${AppSettings.instance.cleanupPercent}% cleanup threshold.';
+      }
+    } catch (e) {
+      failed = true;
+      final reason = _transferError(e, 'Storage operation failed.');
+      if (deleting && !committed) {
+        message = 'Delete failed. $reason';
+      } else if (e is PlatformException && e.code == 'VAULT_CLEANUP_PENDING') {
+        message = "${message ?? ''} Reopen the vault to finish cleanup.";
+      } else {
+        final prefix = message ?? (manual ? '' : 'Previous deletion saved.');
+        message = '$prefix Cleanup incomplete. $reason Retry from the menu or reopen the vault.';
+      }
+    } finally {
+      manager.unfreezeTimers();
+      if (!active() && !finished && messenger.mounted && (committed || _cleanupProgress != null)) {
+        messenger.showSnackBar(SnackBar(
+          content: Text(committed
+              ? 'Deletion saved. Reopen the vault to resume pending cleanup.'
+              : 'Reopen the vault to retry any unfinished cleanup.'),
+        ));
+      }
+      _cleanupRequest = null;
+      if (mounted) {
+        setState(() {
+          _cleanupProgress = null;
+          _isVaultOp = false;
+        });
+        if (message != null && active()) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            behavior: SnackBarBehavior.floating,
+            backgroundColor: CyberpunkTheme.surfaceLight,
+            content: Row(children: [
+              Icon(failed ? Icons.info_outline : Icons.check_circle_outline,
+                  color: failed ? CyberpunkTheme.warning : CyberpunkTheme.neonGreen),
+              const SizedBox(width: 12),
+              Expanded(child: Text(message.trim(), style: const TextStyle(color: Colors.white))),
+            ]),
+          ));
+        }
       }
     }
   }
@@ -1200,133 +1250,6 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
           _isExporting = false;
           _exportProgress = null;
         });
-      }
-    }
-  }
-
-  Future<void> _deleteFolder(String folderPath) async {
-    SecureLogger.d(
-        'VaultHomeScreen', '_deleteFolder: starting deletion of $folderPath');
-    widget.stateManager.recordActivity();
-
-    // Get file count for confirmation message
-    final fileCount =
-        widget.stateManager.getFileCountInFolderRecursive(folderPath);
-    final folderName = folderPath.split('/').last;
-    SecureLogger.d('VaultHomeScreen',
-        '_deleteFolder: folderName=$folderName, fileCount=$fileCount');
-
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: CyberpunkTheme.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: CyberpunkTheme.error.withOpacity(0.3)),
-        ),
-        title: const Text(
-          'DELETE FOLDER',
-          style: TextStyle(color: CyberpunkTheme.error, letterSpacing: 2),
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Are you sure you want to delete "$folderName"?',
-              style: const TextStyle(color: CyberpunkTheme.textSecondary),
-            ),
-            const SizedBox(height: 12),
-            if (fileCount > 0)
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: CyberpunkTheme.error.withOpacity(0.1),
-                  borderRadius: BorderRadius.circular(8),
-                  border:
-                      Border.all(color: CyberpunkTheme.error.withOpacity(0.3)),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.warning_amber,
-                        color: CyberpunkTheme.error, size: 20),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        'This will permanently delete $fileCount file(s) and all subfolders.',
-                        style: TextStyle(
-                          color: CyberpunkTheme.error.withOpacity(0.9),
-                          fontSize: 13,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            const SizedBox(height: 8),
-            const Text(
-              'This action cannot be undone.',
-              style: TextStyle(color: CyberpunkTheme.textHint, fontSize: 12),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel',
-                style: TextStyle(color: CyberpunkTheme.textSecondary)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            style: TextButton.styleFrom(foregroundColor: CyberpunkTheme.error),
-            child: const Text('DELETE FOREVER'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirm == true) {
-      SecureLogger.d(
-          'VaultHomeScreen', '_deleteFolder: user confirmed deletion');
-      // Freeze timers during folder deletion (involves vault write operations)
-      widget.stateManager.freezeTimers();
-      setState(() => _isVaultOp = true);
-      try {
-        SecureLogger.d('VaultHomeScreen',
-            '_deleteFolder: calling stateManager.deleteFolder');
-        final deletedCount = await widget.stateManager.deleteFolder(folderPath);
-        SecureLogger.d(
-            'VaultHomeScreen', '_deleteFolder: deletedCount=$deletedCount');
-
-        // Refresh files without reloading the folder map we just updated.
-        SecureLogger.d(
-            'VaultHomeScreen', '_deleteFolder: calling refreshEntriesOnly');
-        await widget.stateManager.refreshEntriesOnly();
-        SecureLogger.d('VaultHomeScreen',
-            '_deleteFolder: deletion completed successfully');
-
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content:
-                  Text('Deleted folder "$folderName" ($deletedCount files)'),
-              backgroundColor: CyberpunkTheme.warning,
-            ),
-          );
-        }
-      } catch (e) {
-        SecureLogger.e('VaultHomeScreen', '_deleteFolder: error', e);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Delete folder failed: $e'),
-              backgroundColor: CyberpunkTheme.error,
-            ),
-          );
-        }
-      } finally {
-        widget.stateManager.unfreezeTimers();
-        if (mounted) setState(() => _isVaultOp = false);
       }
     }
   }
@@ -1568,11 +1491,12 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
           : _isExporting
               ? 'Exporting...'
               : 'Processing...',
-      progress: _isImporting
-          ? _importProgress
-          : _isExporting
-              ? _exportProgress
-              : null,
+      progress: _isImporting ? _importProgress : _exportProgress,
+      panel: _cleanupProgress == null ? null : VaultCleanupProgress(
+        fraction: _cleanupProgress!,
+        onLock: _lockAndLogout,
+        onActivity: widget.stateManager.recordActivity,
+      ),
       child: GestureDetector(
         onTap: () => widget.stateManager.recordActivity(),
         child: Scaffold(
@@ -1648,11 +1572,21 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
                     _showChangePasswordDialog();
                   } else if (value == 'export') {
                     _showPasswordDialog();
+                  } else if (value == 'compact') {
+                    _confirmStorage();
                   } else if (value == 'upgrade_kdf') {
                     _chooseKdf();
                   }
                 },
                 itemBuilder: (context) => [
+                  const PopupMenuItem(
+                    value: 'compact',
+                    child: Row(children: [
+                      Icon(Icons.cleaning_services_outlined, size: 20, color: CyberpunkTheme.neonGreen),
+                      SizedBox(width: 12),
+                      Flexible(child: Text('Clean Now', style: TextStyle(color: CyberpunkTheme.textPrimary))),
+                    ]),
+                  ),
                   const PopupMenuItem(
                     value: 'upgrade_kdf',
                     child: Row(children: [
@@ -1812,7 +1746,7 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
                             name: name,
                             onTap: () => _enterFolder(name),
                             onRename: () => _renameFolder(fullPath),
-                            onDelete: () => _deleteFolder(fullPath),
+                            onDelete: () => _confirmStorage(folder: fullPath),
                           );
                         }
                         final entry = entries[index - folders.length];
@@ -1820,7 +1754,7 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
                           entry: entry,
                           onTap: () => _openFile(entry),
                           onRename: () => _renameFile(entry),
-                          onDelete: () => _deleteFile(entry),
+                          onDelete: () => _confirmStorage(file: entry),
                           onMove: () => _moveFile(entry),
                           onCopy: () => _copyFile(entry),
                           onExport: () => _exportFile(entry),

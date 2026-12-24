@@ -45,6 +45,13 @@ class TransferProgress {
     );
   }
 
+  // Derive cleanup progress from native byte counters, never from elapsed time.
+  double get cleanupFraction {
+    if (totalBytes <= 0 || bytesProcessed <= 0) return 0;
+    if (isComplete && error == null && bytesProcessed == totalBytes) return 1;
+    return (bytesProcessed / totalBytes).clamp(0.0, 0.999999);
+  }
+
   double get normalized => (percent / 100).clamp(0.0, 1.0);
 }
 

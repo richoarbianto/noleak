@@ -1,3 +1,4 @@
+import 'dart:typed_data' show BytesBuilder;
 import 'package:flutter/services.dart';
 
 /// VaultChannel - Flutter Platform Channel Bridge
@@ -156,7 +157,33 @@ class VaultChannel {
     return Map<String, dynamic>.from(result!);
   }
 
-  /// Delete a file from the vault
+  /// The native engine commits the selected IDs together. False means the
+  /// commit succeeded but the previous root still needs retirement.
+  static Future<bool> deleteSelection(String? vaultId, List<List<int>> ids) async {
+    final bytes = BytesBuilder(copy: false);
+    for (final id in ids) {
+      if (id.length != 16) throw ArgumentError('Invalid file ID');
+      bytes.add(id);
+    }
+    return await _channel.invokeMethod<bool>('deleteSelection', {
+          'vaultId': vaultId,
+          'ids': bytes.takeBytes(),
+        }) ??
+        false;
+  }
+
+  static Future<String> compactVault(String? vaultId, int threshold,
+      {required bool manual, required int request}) async {
+    return await _channel.invokeMethod<String>('compactVault', {
+          'vaultId': vaultId,
+          'threshold': threshold,
+          'manual': manual,
+          'request': request,
+        }) ??
+        (throw StateError('Cleanup result unavailable'));
+  }
+
+  /// Delete an internal metadata entry without scheduling a new cleanup.
   static Future<void> deleteFile(List<int> fileId) async {
     await _channel.invokeMethod('deleteFile', {'fileId': fileId});
   }

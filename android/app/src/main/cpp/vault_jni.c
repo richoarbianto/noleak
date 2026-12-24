@@ -467,12 +467,11 @@ Java_com_noleak_noleak_vault_VaultEngine_nativeDeleteFile(
     UNUSED(clazz);
     size_t id_len;
     uint8_t* c_id = jbytearray_to_uint8(env, fileId, &id_len);
-    if (!c_id || id_len != VAULT_ID_LEN) {
-        if (c_id) free(c_id);
+    if (!c_id || !id_len || id_len % VAULT_ID_LEN) {
+        free(c_id);
         return VAULT_ERR_INVALID_PARAM;
     }
-    
-    int result = vault_delete_file(c_id);
+    int result = vault_delete_files(c_id, id_len / VAULT_ID_LEN);
     free(c_id);
     
     return result;
@@ -506,11 +505,46 @@ Java_com_noleak_noleak_vault_VaultEngine_nativeRenameFile(
     return result;
 }
 
+// The callback is synchronous on the same IO thread and never outlives JNI.
+typedef struct {
+    JNIEnv *env;
+    jobject engine;
+    jmethodID method;
+    int last_percent;
+} compact_callback;
+
+static void compact_progress(void *data, uint64_t done, uint64_t total) {
+    compact_callback *cb = data;
+    if (total == 0) return;
+    int percent;
+    if (done >= total) {
+        percent = 100;
+    } else {
+        percent = (int)((double)done / (double)total * 100.0);
+        if (percent >= 100) percent = 99;
+    }
+    if (percent == cb->last_percent) return;
+    cb->last_percent = percent;
+    JNIEnv *env = cb->env;
+    (*env)->CallVoidMethod(env, cb->engine, cb->method, (jlong)done, (jlong)total);
+    // A UI reporting error must not invalidate a successful commit.
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
 JNIEXPORT jint JNICALL
-Java_com_noleak_noleak_vault_VaultEngine_nativeCompact(JNIEnv* env, jclass clazz) {
-    UNUSED(env);
-    UNUSED(clazz);
-    return vault_compact();
+Java_com_noleak_noleak_vault_VaultEngine_nativeCompact(JNIEnv* env, jobject self,
+                                                        jint threshold) {
+    if (threshold < 0 || threshold > 100) return VAULT_ERR_INVALID_PARAM;
+    jclass type = (*env)->GetObjectClass(env, self);
+    if (!type) return VAULT_ERR_IO;
+    jmethodID method = (*env)->GetMethodID(env, type, "onCompactProgress", "(JJ)V");
+    (*env)->DeleteLocalRef(env, type);
+    if (!method) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return VAULT_ERR_IO;
+    }
+    compact_callback cb = {env, self, method, -1};
+    return vault_compact_at((unsigned)threshold, compact_progress, &cb);
 }
 
 JNIEXPORT jint JNICALL
@@ -672,7 +706,7 @@ static JNINativeMethod gMethods[] = {
     {"nativeSnapshot", "(Ljava/lang/String;)I", (void*)native_snapshot},
     {"nativeReady", "()Z", (void*)native_ready},
     {"nativePending", "()Z", (void*)native_pending},
-    {"nativeCompact", "()I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeCompact},
+    {"nativeCompact", "(I)I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeCompact},
     {"nativeGetEntryCount", "()I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeGetEntryCount},
     {"nativeListFiles", "()[Lcom/noleak/noleak/vault/VaultFileEntry;", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeListFiles},
     {"nativeChangePassword", "([B[B)I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeChangePassword},

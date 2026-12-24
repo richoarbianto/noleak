@@ -89,7 +89,18 @@ class VaultEngine private constructor(private val context: Context) {
     private external fun nativeReadChunk(fileId: ByteArray, chunkIndex: Int): ByteArray?
     private external fun nativeDeleteFile(fileId: ByteArray): Int
     private external fun nativeRenameFile(fileId: ByteArray, name: String): Int
-    private external fun nativeCompact(): Int
+    private external fun nativeCompact(threshold: Int): Int
+    private var copyProgress: ((Long, Long) -> Unit)? = null
+
+    // Called synchronously by the native rewrite on the serialized worker.
+    @Suppress("unused")
+    private fun onCompactProgress(done: Long, total: Long) {
+        copyProgress?.invoke(done, total)
+    }
+
+    private val cleanupQueue by lazy {
+        context.getSharedPreferences("vault_cleanup", Context.MODE_PRIVATE)
+    }
     private external fun nativeInterruptCopies(interrupt: Boolean)
     private external fun nativeSnapshot(path: String): Int
     private external fun nativeReady(): Boolean
@@ -305,6 +316,9 @@ class VaultEngine private constructor(private val context: Context) {
     /**
      * Close the vault
      */
+    // Signal before the bridge waits for the same mutex as an active copy.
+    fun interruptCopies() = nativeInterruptCopies(true)
+
     fun close() {
         sessionGeneration.incrementAndGet()
         nativeInterruptCopies(true)
@@ -519,6 +533,7 @@ class VaultEngine private constructor(private val context: Context) {
      */
     @Synchronized
     fun deleteFile(fileId: ByteArray): Result<Unit> {
+        if (fileId.size != 16) return Result.failure(VaultException.fromCode(VAULT_ERR_INVALID_PARAM))
         if (!nativeReady()) return Result.failure(unavailable())
         val result = nativeDeleteFile(fileId)
         markCommittedMutation(result)
@@ -544,20 +559,61 @@ class VaultEngine private constructor(private val context: Context) {
         }
     }
     
-    /**
-     * Compact the vault
-     */
+    // Only the private file basename and whether a manual rewrite is owed
+    // are persisted. Write intent before the commit so a lock cannot lose it.
     @Synchronized
-    fun compact(): Result<Unit> {
-        val result = nativeCompact()
-        markCommittedMutation(result)
-        return if (result == VAULT_OK) {
-            Result.success(Unit)
-        } else {
-            Result.failure(VaultException.fromCode(result))
+    fun deleteSelection(session: UnlockSession, ids: ByteArray): Result<Boolean> {
+        if (ids.isEmpty() || ids.size % 16 != 0 || unlockSession(session.path) != session ||
+            !nativeReady()) return Result.failure(unavailable())
+        val key = File(session.path).name
+        val queued = cleanupQueue.contains(key)
+        if (!queued && !cleanupQueue.edit().putBoolean(key, false).commit()) {
+            return Result.failure(VaultException("Cannot schedule storage cleanup.", VAULT_ERR_IO))
         }
+        val result = nativeDeleteFile(ids)
+        markCommittedMutation(result)
+        if (result == VAULT_OK || result == VAULT_ERR_RETIREMENT_PENDING) {
+            return Result.success(result == VAULT_OK)
+        }
+        if (!queued) cleanupQueue.edit().remove(key).commit()
+        return Result.failure(VaultException.fromCode(result))
     }
-    
+
+    @Synchronized
+    fun compact(
+        session: UnlockSession, threshold: Int, manual: Boolean,
+        progress: (Long, Long) -> Unit
+    ): Result<String> {
+        if (threshold !in 1..100) return Result.failure(VaultException.fromCode(VAULT_ERR_INVALID_PARAM))
+        if (unlockSession(session.path) != session) return Result.failure(unavailable())
+        val key = File(session.path).name
+        if (!manual && !cleanupQueue.contains(key)) return Result.success("idle")
+        if (!nativeReady()) return Result.failure(unavailable())
+        if (nativeStreamingListPending()?.isNotEmpty() == true) {
+            return Result.failure(VaultException("Finish or cancel the pending import first.", VAULT_ERR_IO))
+        }
+        if (manual && !cleanupQueue.edit().putBoolean(key, true).commit()) {
+            return Result.failure(VaultException("Cannot schedule storage cleanup.", VAULT_ERR_IO))
+        }
+        val force = manual || cleanupQueue.getBoolean(key, false)
+        copyProgress = progress
+        val result = try {
+            nativeCompact(if (force) 0 else threshold)
+        } finally {
+            copyProgress = null
+        }
+        // Below threshold: retain the marker, e.g. if the user changes the setting.
+        if (result == 1) return Result.success("below")
+        markCommittedMutation(result)
+        if (result == VAULT_ERR_RETIREMENT_PENDING) {
+            // The compacted copy already replaced the vault; only checkpoint sealing remains.
+            cleanupQueue.edit().remove(key).commit()
+        }
+        if (result != VAULT_OK) return Result.failure(VaultException.fromCode(result))
+        cleanupQueue.edit().remove(key).commit()
+        return Result.success("cleaned")
+    }
+
     /**
      * Get number of entries in vault
      */

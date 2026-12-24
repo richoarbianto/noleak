@@ -30,6 +30,8 @@ class VaultStorageTest {
     @After fun cleanup() {
         engine.close()
         for (file in listOf(active, backup)) VaultCheckpoint(context, file.path).delete()
+        context.getSharedPreferences("vault_cleanup", android.content.Context.MODE_PRIVATE)
+            .edit().remove(active.name).remove(backup.name).commit()
         dir.deleteRecursively()
     }
 
@@ -136,11 +138,61 @@ class VaultStorageTest {
         assertEquals(12L, engine.getKdfInfo()["opslimit"])
     }
 
+    @Test fun batchCleanupResumesAfterLockAndReportsVerifiedBytes() {
+        engine.openAtPath(active.path, first).getOrThrow()
+        fun current() = checkNotNull(engine.unlockSession(active.path))
+        val progress = mutableListOf<Pair<Long, Long>>()
+        fun cleanup(manual: Boolean = false) = engine.compact(current(), 25, manual) { done, total ->
+            progress.add(done to total)
+        }
+        assertEquals("idle", cleanup().getOrThrow())
+        val data = ByteArray(512 * 1024) { it.toByte() }
+        val keep = engine.importFile(data, 1, "keep", "text/plain").getOrThrow()
+        val small = engine.importFile(byteArrayOf(2), 1, "small", "text/plain").getOrThrow()
+        val tiny = engine.importFile(byteArrayOf(3), 1, "tiny", "text/plain").getOrThrow()
+        assertTrue(engine.deleteSelection(current(), small + tiny).getOrThrow())
+        assertEquals("below", cleanup().getOrThrow())
+        assertTrue(progress.isEmpty())
+        val before = active.length()
+        val stale = current()
+        engine.interruptCopies()
+        assertTrue(cleanup(manual = true).isFailure)
+        assertEquals(before, active.length())
+        assertFalse(progress.any { it.first == it.second })
+        engine.close()
+        engine.openAtPath(active.path, first).getOrThrow()
+        assertTrue(engine.compact(stale, 25, true) { _, _ -> fail() }.isFailure)
+        progress.clear()
+        assertEquals("cleaned", cleanup().getOrThrow())
+        assertTrue(active.length() < before)
+        assertEquals(0L, progress.first().first)
+        assertEquals(active.length() to active.length(), progress.last())
+        assertTrue(progress.zipWithNext().all { (a, b) -> a.first < b.first && a.second == b.second })
+        assertEquals("idle", cleanup().getOrThrow())
+        assertTrue(engine.deleteFile(ByteArray(32)).isFailure)
+        engine.streamingInit().getOrThrow()
+        val pending = engine.streamingStart(
+            "pending", ByteArray(32), "part.bin", "application/octet-stream",
+            VaultEngine.FILE_TYPE_TXT, 4096L
+        ).getOrThrow()
+        assertTrue(cleanup(manual = true).isFailure)
+        engine.streamingAbort(pending.importId).getOrThrow()
+        assertEquals("idle", cleanup().getOrThrow())
+        assertArrayEquals(data, engine.readFile(keep).getOrThrow())
+        assertTrue(engine.deleteSelection(current(), keep).getOrThrow())
+        assertEquals("cleaned", cleanup().getOrThrow())
+        assertEquals("idle", cleanup().getOrThrow())
+    }
+
     @Test fun newPassphrasesCheckedAtBothBoundaries() {
         val original = active.readBytes()
         engine.openAtPath(active.path, first).getOrThrow()
         assertTrue(VaultEngine.newPassphraseRating("🔐oR4!dGzBqW9".toByteArray()) >= 2)
-        for (pattern in listOf("NoLeak123456!", "aaaaaaaaaaa1!", "🔐".repeat(12) + "1!", "Qwerty123456!")) {
+        for (pattern in listOf(
+            "Alhamdulillah1!", "Sayangkamu123!", "Ganteng_banget1",
+            "IndonesiaMerdeka45!", "RahasiaNegara99!", "B1sm1llah_Sukses!",
+            "NoLeak123456!", "aaaaaaaaaaa1!", "🔐".repeat(12) + "1!", "Qwerty123456!"
+        )) {
             val bytes = pattern.toByteArray()
             assertEquals(1, VaultEngine.newPassphraseRating(bytes))
             assertTrue(engine.changePassword(first, bytes).isFailure)

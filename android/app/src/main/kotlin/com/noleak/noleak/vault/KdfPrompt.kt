@@ -1,11 +1,11 @@
 package com.noleak.noleak.vault
 
-import android.app.AlertDialog
-import android.widget.ArrayAdapter
-import android.widget.Spinner
+import android.app.Dialog
+import android.graphics.drawable.GradientDrawable
+import android.view.View
+import android.view.Window
 import android.content.Context
 import android.os.Build
-import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -37,28 +37,16 @@ class KdfPrompt(context: Context) {
             return plan.baseline
         }
         if (!inForeground(host)) return null
-        val creating = path == null
-        val builder = AlertDialog.Builder(host, android.R.style.Theme_Material_Dialog_Alert)
-        val picker = if (options.size > 1) Spinner(builder.context, Spinner.MODE_DROPDOWN).apply {
-            adapter = ArrayAdapter(builder.context, android.R.layout.simple_spinner_item,
-                options.map { it.description + if (it == plan.stronger) " (recommended)" else "" }
-            ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
-            filterTouchesWhenObscured = true
-            builder.setView(this)
-        } else null
-        val message = (if (creating) "Automatic" else "Current") + " · " + plan.baseline.description +
-            (if (picker != null) "" else "\n" +
-                (if (target == plan.stronger) "Recommended" else "Manual") + " · " + target.description) +
-            "\n\nMore passes slow password guessing and can make unlocking much slower." +
-            (if (options.any { it.bytes > plan.baseline.bytes }) " Lower-memory devices may not open new backups." else "") +
-            (if (creating) "" else "\n\nYour password and older backups stay unchanged.") +
-            "\n\nYou cannot lower these settings later." +
-            (if (picker != null) "\n\nTap below to choose up to 12 passes." else "")
-        val dialog = builder.setTitle(if (creating) "Choose Argon2id KDF" else "Upgrade Argon2id KDF?")
-            .setMessage(message)
-            .setPositiveButton(if (creating) "Use stronger" else "Upgrade", null)
-            .setNegativeButton(if (creating) "Use automatic" else "Keep current", null)
-            .create()
+        val dialog = Dialog(host, android.R.style.Theme_Material_Dialog_NoActionBar)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val content = KdfChoiceView(dialog.context, plan, options, path == null)
+        dialog.setContentView(content)
+        val density = host.resources.displayMetrics.density
+        dialog.window?.setBackgroundDrawable(GradientDrawable().apply {
+            setColor(0xff121414.toInt())
+            setStroke(density.toInt().coerceAtLeast(1), 0xff343939.toInt())
+            cornerRadius = 22 * density
+        })
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) dialog.window?.setHideOverlayWindows(true)
         val observer = object : DefaultLifecycleObserver {
@@ -73,15 +61,14 @@ class KdfPrompt(context: Context) {
                     }
                     dialog.setOnDismissListener { finish(null) }
                     dialog.show()
-                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).apply {
-                        filterTouchesWhenObscured = true
-                        setOnTouchListener { _, event ->
-                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                                event.flags and MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED != 0
-                        }
-                        setOnClickListener { finish(options.getOrNull(picker?.selectedItemPosition ?: 0)) }
+                    val width = minOf(420, host.resources.configuration.screenWidthDp - 32)
+                    dialog.window?.setLayout((width * density).toInt(), WindowManager.LayoutParams.WRAP_CONTENT)
+                    content.findViewById<View>(android.R.id.button1).setOnClickListener {
+                        finish(content.selection)
                     }
-                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { finish(plan.baseline) }
+                    content.findViewById<View>(android.R.id.button2).setOnClickListener {
+                        finish(plan.baseline)
+                    }
                 }
             }?.takeIf { inForeground(host) }
         } finally {

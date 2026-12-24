@@ -279,71 +279,74 @@ int vault_read_chunk(const uint8_t file_id[VAULT_ID_LEN], uint32_t chunk_idx,
   return VAULT_OK;
 }
 
+static int compare_ids(const void *left, const void *right) {
+  return memcmp(left, right, VAULT_ID_LEN);
+}
+
 int vault_delete_file(const uint8_t file_id[VAULT_ID_LEN]) {
+  return vault_delete_files(file_id, 1);
+}
+
+// Commit all selected IDs in one index. A missing or duplicate ID aborts the
+// entire batch. Keep the live entries untouched until a new root is durable.
+int vault_delete_files(const uint8_t *ids, size_t count) {
   if (!g_vault.is_open)
     return VAULT_ERR_NOT_OPEN;
-  if (!file_id)
+  if (!ids || !count)
     return VAULT_ERR_INVALID_PARAM;
-
-  int found_idx = -1;
-  for (uint32_t i = 0; i < g_vault.entry_count; i++) {
-    if (memcmp(g_vault.entries[i].file_id, file_id, VAULT_ID_LEN) == 0) {
-      found_idx = (int)i;
-      break;
-    }
-  }
-  if (found_idx < 0)
-    return VAULT_ERR_NOT_FOUND;
-
   uint32_t old_count = g_vault.entry_count;
-  vault_entry_t *backup_entries = NULL;
-  int result = clone_entries(g_vault.entries, old_count, &backup_entries);
-  if (result != VAULT_OK)
-    return result;
-
-  // Remove from the encrypted index only. The retired per-commit index key
-  // makes the orphaned ciphertext inaccessible; compaction reclaims its space.
-
-  uint32_t new_count = g_vault.entry_count - 1;
-
-  // Free the entry being deleted
-  vault_free_entry(&g_vault.entries[found_idx]);
-
-  // Shift remaining entries down
-  if ((uint32_t)found_idx < new_count) {
-    memmove(&g_vault.entries[found_idx], &g_vault.entries[found_idx + 1],
-            (new_count - found_idx) * sizeof(vault_entry_t));
-  }
-
-  // Update count
-  g_vault.entry_count = new_count;
-
-  // Resize array if needed (optional, can skip for performance)
-  if (new_count > 0) {
-    vault_entry_t *resized =
-        realloc(g_vault.entries, new_count * sizeof(vault_entry_t));
-    if (resized) {
-      g_vault.entries = resized;
+  if (count > old_count)
+    return VAULT_ERR_NOT_FOUND;
+  uint8_t *sorted = malloc(count * VAULT_ID_LEN);
+  if (!sorted)
+    return VAULT_ERR_MEMORY;
+  memcpy(sorted, ids, count * VAULT_ID_LEN);
+  qsort(sorted, count, VAULT_ID_LEN, compare_ids);
+  for (size_t i = 1; i < count; ++i) {
+    if (!compare_ids(sorted + (i - 1) * VAULT_ID_LEN, sorted + i * VAULT_ID_LEN)) {
+      free(sorted);
+      return VAULT_ERR_INVALID_PARAM;
     }
-    // If realloc fails, we still have valid data, just wasted space
-  } else {
-    free(g_vault.entries);
-    g_vault.entries = NULL;
   }
 
-  // Save only index section - doesn't load any payloads
+  vault_entry_t *old = g_vault.entries;
+  vault_entry_t *next = NULL;
+  int result = clone_entries(old, old_count, &next);
+  if (result != VAULT_OK) {
+    free(sorted);
+    return result;
+  }
+  uint32_t kept = 0;
+  for (uint32_t i = 0; i < old_count; ++i) {
+    if (bsearch(next[i].file_id, sorted, count, VAULT_ID_LEN, compare_ids)) {
+      vault_free_entry(&next[i]);
+    } else {
+      if (kept != i) {
+        next[kept] = next[i];
+        memset(&next[i], 0, sizeof(next[i]));
+      }
+      ++kept;
+    }
+  }
+  free(sorted);
+  if (old_count - kept != count) {
+    free_entries_array(next, kept);
+    return VAULT_ERR_NOT_FOUND;
+  }
+  if (!kept) {
+    free(next);
+    next = NULL;
+  }
+  g_vault.entries = next;
+  g_vault.entry_count = kept;
   result = vault_save_index_only();
-  if (result != VAULT_OK && result != VAULT_ERR_RETIREMENT_PENDING) {
-    LOGE("vault_delete_file: vault_save_index_only failed with %d", result);
-    free_entries_array(g_vault.entries, g_vault.entry_count);
-    g_vault.entries = backup_entries;
+  if (result == VAULT_OK || result == VAULT_ERR_RETIREMENT_PENDING) {
+    free_entries_array(old, old_count);
+  } else {
+    g_vault.entries = old;
     g_vault.entry_count = old_count;
-    backup_entries = NULL;
+    free_entries_array(next, kept);
   }
-
-  if (backup_entries)
-    free_entries_array(backup_entries, old_count);
-
   return result;
 }
 
@@ -434,17 +437,8 @@ int vault_list_files(vault_entry_t **entries_out, uint32_t *count_out) {
 }
 
 int vault_compact(void) {
-  if (!g_vault.is_open)
-    return VAULT_ERR_NOT_OPEN;
-  if (g_vault.total_size == 0)
-    return VAULT_OK;
-
-  if (g_vault.free_space * 100 < g_vault.total_size * 25) {
-    LOGI("Compaction not needed (free space %llu bytes)",
-         (unsigned long long)g_vault.free_space);
-    return VAULT_OK;
-  }
-  return vault_compact_storage();
+  int result = vault_compact_at(25, NULL, NULL);
+  return result == VAULT_COMPACT_SKIPPED ? VAULT_OK : result;
 }
 
 int vault_get_stats(uint64_t *total_size_out, uint64_t *free_space_out) {

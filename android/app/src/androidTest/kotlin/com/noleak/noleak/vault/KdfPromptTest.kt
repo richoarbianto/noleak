@@ -3,7 +3,6 @@ package com.noleak.noleak.vault
 import android.content.Intent
 import android.view.inspector.WindowInspector
 import android.widget.Button
-import android.widget.Spinner
 import android.view.ViewGroup
 import androidx.core.view.descendants
 import androidx.test.filters.SdkSuppress
@@ -49,11 +48,13 @@ class KdfPromptTest {
                             val button = WindowInspector.getGlobalWindowViews()
                                 .mapNotNull { it.findViewById<Button>(buttonId) }.single()
                             if (manual) {
-                                val picker = (button.rootView as ViewGroup).descendants
-                                    .filterIsInstance<Spinner>().single()
-                                assertEquals(9, picker.count)
-                                assertTrue(picker.getItemAtPosition(8).toString().contains("12 passes"))
-                                picker.setSelection(8)
+                                val passes = (button.rootView as ViewGroup).descendants
+                                    .filterIsInstance<Button>()
+                                    .filter { it.text.toString().toIntOrNull() != null }.toList()
+                                assertEquals((4..12).map { it.toString() }, passes.map { it.text.toString() })
+                                assertTrue(passes.last().performClick())
+                                assertTrue(button.rootView.findViewById<Button>(android.R.id.button1)
+                                    .text.contains("12 passes"))
                             }
                             if (buttonId == android.R.id.button1) assertTrue(button.filterTouchesWhenObscured)
                             assertTrue(button.performClick())

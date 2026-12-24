@@ -24,7 +24,7 @@
     }                                                                          \
   } while (0)
 
-static int no_space, fail_replace, fail_slot, fail_seal, fail_stage;
+static int no_space, fail_replace, fail_slot, fail_write_enospc, fail_seal, fail_stage;
 static int test_space(int fd, struct statvfs *s) {
   int code = fstatvfs(fd, s);
   if (no_space)
@@ -33,6 +33,13 @@ static int test_space(int fd, struct statvfs *s) {
 }
 static int test_rename(const char *from, const char *to) {
   return fail_replace ? -1 : rename(from, to);
+}
+static ssize_t test_write(int fd, const void *p, size_t n) {
+  if (fail_write_enospc > 0 && --fail_write_enospc == 0) {
+    errno = ENOSPC;
+    return -1;
+  }
+  return write(fd, p, n);
 }
 static ssize_t test_pwrite(int fd, const void *p, size_t n, off_t pos) {
   if (fail_slot > 0 && --fail_slot == 0) {
@@ -44,10 +51,12 @@ static ssize_t test_pwrite(int fd, const void *p, size_t n, off_t pos) {
 
 #define fstatvfs test_space
 #define rename test_rename
+#define write test_write
 #define pwrite test_pwrite
 #include "vault_container.c"
 #undef fstatvfs
 #undef rename
+#undef write
 #undef pwrite
 
 static const char *active = "active.dat";
@@ -111,6 +120,23 @@ static void check_files(uint8_t id[16], uint8_t video[16]) {
   free(bytes);
 }
 
+static uint64_t last_done, final_size;
+static int callbacks, cancel_during_copy;
+static void track_copy(void *ctx, uint64_t done, uint64_t total) {
+  (void)ctx;
+  CHECK(total > 0 && done <= total);
+  if (callbacks == 0) {
+    CHECK(done == 0);
+    final_size = total;
+  } else {
+    CHECK(total == final_size && done >= last_done);
+  }
+  ++callbacks;
+  last_done = done;
+  if (cancel_during_copy && done && done < total)
+    vault_interrupt_copies(1);
+}
+
 int main(void) {
   OK(vault_init());
   vault_set_kdf_profile_by_ram(1024, 512, 1, 1);
@@ -121,6 +147,17 @@ int main(void) {
   static const uint8_t strong[] = "oR4!dGzBqW9x";
   CHECK(!vault_valid_new_passphrase(PASS(short_utf8)));
   CHECK(vault_new_passphrase_rating(PASS(predictable)) == 1);
+  const char *patterns[] = {"Alhamdulillah1!", "Sayangkamu123!", "Ganteng_banget1",
+                            "Akucintakamu1!", "Bismillah123!", "IndonesiaMerdeka45!",
+                            "AnakSholeh123!", "RahasiaNegara99!", "PersibBandung33!",
+                            "NasiGoreng123!", "B1sm1llah_Sukses!", "KopiHitam2026!",
+                            "SemangatKerja1!", "CintaSejati99!", "J@kartaSelatan1!"};
+  for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); ++i)
+    CHECK(vault_new_passphrase_rating((const uint8_t *)patterns[i],
+                                      strlen(patterns[i])) == 1);
+  static const uint8_t random_strong[] = "k9!Qp7#vM2xR";
+  CHECK(vault_valid_new_passphrase(PASS(random_strong)));
+  puts("PASS Indonesian password patterns rejected");
   CHECK(vault_create(active, PASS(predictable)) == VAULT_ERR_WEAK_PASSPHRASE);
   CHECK(vault_valid_new_passphrase(PASS(strong)));
   CHECK(vault_create(active, PASS(weak)) == VAULT_ERR_WEAK_PASSPHRASE);
@@ -144,6 +181,14 @@ int main(void) {
   OK(vault_import_file(big, VAULT_CHUNK_SIZE + 2, 3, "gone", "video/mp4",
                        removed));
   free(big);
+  uint8_t batch[2 * VAULT_ID_LEN];
+  memcpy(batch, removed, VAULT_ID_LEN);
+  memcpy(batch + VAULT_ID_LEN, removed, VAULT_ID_LEN);
+  fingerprint(active, hash);
+  CHECK(vault_delete_files(batch, 2) == VAULT_ERR_INVALID_PARAM);
+  memset(batch + VAULT_ID_LEN, 0, VAULT_ID_LEN);
+  CHECK(vault_delete_files(batch, 2) == VAULT_ERR_NOT_FOUND);
+  unchanged(hash);
   OK(vault_delete_file(removed));
   check_files(id, video);
   size_t before = fingerprint(active, hash);
@@ -250,7 +295,37 @@ int main(void) {
   OK(vault_open(active, PASS(changed)));
   CHECK(vault_ready() && !strcmp(g_vault.entries[0].name, "newest"));
   check_files(id, video);
-  OK(vault_compact_storage());
+  // Recovery above already rewrote the file. Create fresh reclaimable bytes.
+  big = calloc(1, VAULT_CHUNK_SIZE);
+  CHECK(big);
+  OK(vault_import_file(big, VAULT_CHUNK_SIZE, 3, "discard", "video/mp4", removed));
+  free(big);
+  OK(vault_delete_file(removed));
+  CHECK(vault_compact_at(100, track_copy, NULL) == VAULT_COMPACT_SKIPPED);
+  CHECK(!callbacks);
+  CHECK(vault_compact_at(101, track_copy, NULL) == VAULT_ERR_INVALID_PARAM);
+  fingerprint(active, hash);
+  cancel_during_copy = 1;
+  CHECK(vault_compact_at(25, track_copy, NULL) == VAULT_ERR_NOT_OPEN);
+  CHECK(callbacks > 1 && last_done < final_size);
+  vault_interrupt_copies(0);
+  unchanged(hash);
+  CHECK(access("active.dat.tmp", F_OK) != 0);
+  cancel_during_copy = 0;
+  fail_write_enospc = 3;
+  callbacks = 0;
+  CHECK(vault_compact_at(25, track_copy, NULL) == VAULT_ERR_NO_SPACE);
+  fail_write_enospc = 0;
+  unchanged(hash);
+  CHECK(access("active.dat.tmp", F_OK) != 0);
+  callbacks = 0;
+  uint64_t expected = g_vault.total_size - g_vault.free_space;
+  OK(vault_compact_at(25, track_copy, NULL));
+  CHECK(callbacks >= 4 && last_done == final_size && final_size == expected);
+  CHECK(fingerprint(active, hash) == final_size && g_vault.free_space == 0);
+  CHECK(vault_compact_at(1, track_copy, NULL) == VAULT_COMPACT_SKIPPED);
+  unchanged(hash);
+  puts("PASS threshold, padding, byte progress, mid-write ENOSPC, cancelled copy and retry");
   vault_close();
   OK(vault_open(active, PASS(changed)));
   check_files(id, video);
@@ -365,6 +440,31 @@ int main(void) {
   vault_close();
   puts("PASS selected creation, monotone KDF upgrade, same credentials and "
        "file keys, failure recovery, old backup");
+
+  OK(vault_open(active, PASS(original)));
+  uint8_t extra[16];
+  OK(vault_import_file((const uint8_t *)"small", 5, 1, "extra.txt", "text/plain", extra));
+  memcpy(batch, id, VAULT_ID_LEN);
+  memcpy(batch + VAULT_ID_LEN, extra, VAULT_ID_LEN);
+  uint64_t seq = g_vault.commit_sequence;
+  no_space = 1;
+  CHECK(vault_delete_files(batch, 2) == VAULT_ERR_NO_SPACE);
+  CHECK(g_vault.entry_count == 3 && g_vault.commit_sequence == seq);
+  no_space = 0;
+  OK(vault_delete_files(batch, 2));
+  CHECK(g_vault.entry_count == 1 && g_vault.commit_sequence == seq + 1);
+  CHECK(!memcmp(g_vault.entries[0].file_id, video, VAULT_ID_LEN));
+  CHECK(vault_compact_at(25, NULL, NULL) == VAULT_COMPACT_SKIPPED);
+  callbacks = 0;
+  OK(vault_compact_at(0, track_copy, NULL));
+  CHECK(callbacks && last_done == final_size && !g_vault.free_space);
+  OK(vault_delete_file(video));
+  OK(vault_compact_storage());
+  vault_close();
+  OK(vault_open(active, PASS(original)));
+  CHECK(g_vault.entry_count == 0 && !g_vault.free_space);
+  vault_close();
+  puts("PASS single-commit batch, failed batch, forced cleanup and empty vault");
 
   FILE *partial = fopen(active, "r+b");
   CHECK(partial && ftruncate(fileno(partial), 512) == 0 &&

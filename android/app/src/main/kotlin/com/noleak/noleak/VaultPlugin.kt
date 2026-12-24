@@ -422,6 +422,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             "readTextPreview" -> handleReadTextPreview(call, result)
             "renderPdfPage" -> handleRenderPdfPage(call, result)
             "deleteFile" -> handleDeleteFile(call, result)
+            "deleteSelection", "compactVault" -> handleVaultStorage(call, result)
             "renameFile" -> handleRenameFile(call, result)
             "copyFile" -> handleCopyFile(call, result)
             "exportFile" -> handleExportFile(call, result)
@@ -544,6 +545,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
     }
 
     private fun handleCloseVault(result: MethodChannel.Result) {
+        engine.interruptCopies()
         pendingUnlock = null
         approvedKdf = null
         scope.launch {
@@ -1434,6 +1436,38 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         }
     }
     
+    private fun handleVaultStorage(call: MethodCall, result: MethodChannel.Result) {
+        val id = call.argument<String>("vaultId")
+        val path = if (id == null) vaultRegistry.legacyPath() else vaultRegistry.getVaultPath(id)
+        val session = path?.let { engine.unlockSession(it) }
+        if (session == null || pendingUnlock != null) {
+            result.error("VAULT_LOCKED", "Unlock the vault first.", null)
+            return
+        }
+        val deleting = call.method == "deleteSelection"
+        val failure = if (deleting) "DELETE_FAILED" else "CLEANUP_FAILED"
+        scope.launch {
+            try {
+                if (deleting) {
+                    val ids = requireNotNull(call.argument<ByteArray>("ids"))
+                    result.success(vaultBridge.deleteSelection(session, ids).getOrThrow())
+                } else {
+                    val threshold = requireNotNull(call.argument<Int>("threshold"))
+                    val manual = call.argument<Boolean>("manual") == true
+                    val request = requireNotNull(call.argument<Int>("request"))
+                    val status = vaultBridge.compact(session, threshold, manual) { done, total ->
+                        scope.launch {
+                            emitTransferProgress("compact_$request", done, total, done == total)
+                        }
+                    }.getOrThrow()
+                    result.success(status)
+                }
+            } catch (error: Exception) {
+                reportVaultFailure(error, result, failure)
+            }
+        }
+    }
+
     private fun handleDeleteFile(call: MethodCall, result: MethodChannel.Result) {
         val fileIdList = call.argument<List<Int>>("fileId")
         if (fileIdList == null) {

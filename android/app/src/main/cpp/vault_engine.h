@@ -436,6 +436,7 @@ int vault_read_chunk(const uint8_t file_id[VAULT_ID_LEN], uint32_t chunk_idx,
  * @return VAULT_OK on success
  */
 int vault_delete_file(const uint8_t file_id[VAULT_ID_LEN]);
+int vault_delete_files(const uint8_t *ids, size_t count);
 
 /**
  * Rename a file in the vault
@@ -459,6 +460,11 @@ int vault_list_files(vault_entry_t **entries_out, uint32_t *count_out);
  * @return VAULT_OK on success
  */
 int vault_compact(void);
+
+#define VAULT_COMPACT_SKIPPED 1
+typedef void (*vault_progress_fn)(void *context, uint64_t done, uint64_t total);
+// A zero threshold requests an unconditional, verified manual rewrite.
+int vault_compact_at(unsigned threshold, vault_progress_fn progress, void *context);
 
 /** Rewrite active ciphertext into a compact append-only container. */
 int vault_compact_storage(void);

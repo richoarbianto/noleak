@@ -53,7 +53,8 @@ NoLeak has no cloud sync, remote account, server-side recovery, or passphrase re
 - Recursively import folders while preserving their relative structure. NoLeak uses temporary folder access and releases saved read grants from earlier versions on startup.
 - Create virtual folders inside a vault.
 - Search, rename, move, copy, export, and delete files.
-- Rename or recursively delete folders and their contents.
+- Rename or recursively delete folders and their contents in a single index commit.
+- Reclaim deleted space automatically once the configurable threshold is reached (default 25% in Settings), or run manual cleanup anytime from **⋮ → Clean Now**.
 - Export individual files as plaintext only after an explicit warning. Encrypted vault export remains a separate workflow.
 
 ### Offline storage
@@ -90,8 +91,8 @@ The policy assumes a trusted Android system and an authentic APK. Other apps wit
 - Configurable biometric session re-authentication: 3, 5, or 10 minutes.
 - Secure on-screen keyboard is enabled by default, supports in-app cursor navigation, and can be disabled in settings.
 - New passphrases require at least 12 Unicode code points, an ASCII digit, and an ASCII punctuation mark such as `!` or `#`. The maximum is 1,024 UTF-8 bytes. These checks apply when creating a vault or changing the passphrase. Existing credentials remain valid for their vaults.
-- The offline meter and the native save operation both use [zxcvbn-c 2.7](android/app/src/main/cpp/third_party/zxcvbn/README.md). The bundled dictionaries and pattern checks reject predictable choices. No password or hash is sent to a service. The check does not cover every leaked password.
-- The estimator looks at the first 100 Unicode code points and approximates non-ASCII characters with one byte each. Its dictionaries mostly cover English. A score of 40 estimated bits is the local acceptance threshold. The score is a heuristic, and the full original UTF-8 passphrase goes into Argon2id.
+- The offline meter and the native save operation both use [zxcvbn-c 2.7](android/app/src/main/cpp/third_party/zxcvbn/README.md) with a curated local Indonesian dictionary (2,218 terms in `passphrase_id.h`). The bundled dictionaries and pattern checks reject predictable English and Indonesian choices. No password or hash is sent to a service. The check does not cover every leaked password.
+- The estimator looks at the first 100 Unicode code points and approximates non-ASCII characters with one byte each. A score of 40 estimated bits is the local acceptance threshold. The score is a heuristic, and the full original UTF-8 passphrase goes into Argon2id.
 - Persistent per-vault backoff protects app-mediated password checks, including open, verify, title changes, password changes, and deletion. After five failures, lockout starts at one minute and doubles up to 30 minutes.
 
 ## Supported imports
@@ -129,7 +130,7 @@ Video and PDF use streaming/page-based paths. Image, Office, and audio flows tha
 
 Streaming import is memory-bounded. While an import is resumable, encrypted pending chunks use about `N` bytes; finalization appends about another `N` bytes of encrypted payload before those chunks are removed. Leave roughly `2N` of free storage for an import of size `N`.
 
-The active vault can grow as encrypted records accumulate. An encrypted backup includes only current entries. Export needs enough private space for a temporary encrypted copy plus space for the destination. It validates all active files, so it may take longer than a password change.
+The active vault can grow as encrypted records accumulate. Deleting a file or an entire folder subtree commits the updated index once. Automatic storage cleanup runs after deletion when reclaimable bytes reach the threshold configured in Settings (default 25%; options 10%–75%). You can also run an unconditional rewrite from **⋮ → Clean Now**. Cleanup copies and authenticates active records into a sibling temporary file, reports progress from actual verified bytes, and replaces the vault atomically after verification. Allow free space for the temporary copy; locking interrupts cleanup safely and pending cleanup retries on the next unlock. An encrypted backup includes only current entries. Export needs enough private space for a temporary encrypted copy plus space for the destination. It validates all active files, so it may take longer than a password change.
 
 Import adds a separate vault. Use the passphrase in effect when the backup was made. Import checks the file structure and reports the KDF settings claimed by its header. The first successful unlock verifies the root and index. Keep your original backup until you have checked the restored files.
 

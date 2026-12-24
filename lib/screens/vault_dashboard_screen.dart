@@ -1712,6 +1712,96 @@ class _SettingsSheetState extends State<_SettingsSheet> {
 
             const SizedBox(height: 16),
 
+            // Automatic cleanup threshold setting
+            ListenableBuilder(
+              listenable: AppSettings.instance,
+              builder: (context, _) {
+                final cleanupPercent = AppSettings.instance.cleanupPercent;
+                return Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: CyberpunkTheme.surfaceLight,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: CyberpunkTheme.surfaceBorder),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: CyberpunkTheme.neonGreen.withOpacity(0.1),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: const Icon(
+                          Icons.cleaning_services_outlined,
+                          color: CyberpunkTheme.neonGreen,
+                          size: 24,
+                        ),
+                      ),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Automatic Cleanup',
+                              style: TextStyle(
+                                color: CyberpunkTheme.textPrimary,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              'Clean up after deletions once at least $cleanupPercent% can be reclaimed',
+                              style: const TextStyle(
+                                color: CyberpunkTheme.textHint,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      DropdownButtonHideUnderline(
+                        child: DropdownButton<int>(
+                          value: cleanupPercent,
+                          dropdownColor: CyberpunkTheme.surface,
+                          style: const TextStyle(
+                            color: CyberpunkTheme.neonGreen,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          items: AppSettings.cleanupOptions
+                              .map((p) => DropdownMenuItem(
+                                    value: p,
+                                    child: Text('$p%'),
+                                  ))
+                              .toList(),
+                          onChanged: (value) async {
+                            if (value == null) return;
+                            try {
+                              await AppSettings.instance
+                                  .setCleanupPercent(value);
+                            } catch (_) {
+                              if (!context.mounted) return;
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                      'Could not save cleanup threshold.'),
+                                ),
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+            const SizedBox(height: 16),
+
             // Idle timeout setting
             ListenableBuilder(
               listenable: AppSettings.instance,

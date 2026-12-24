@@ -485,18 +485,24 @@ class VaultBridge private constructor(private val context: Context) {
         }
     }
     
-    /**
-     * Compact vault
-     */
-    suspend fun compact(): Result<Unit> = withContext(Dispatchers.IO) {
-        if (!checkEnvironment()) {
-            return@withContext Result.failure(SecurityException("Environment not supported"))
+    suspend fun deleteSelection(session: UnlockSession, ids: ByteArray): Result<Boolean> =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                if (!checkEnvironment()) Result.failure(SecurityException("Environment not supported"))
+                else vaultEngine.deleteSelection(session, ids)
+            }
         }
+
+    suspend fun compact(
+        session: UnlockSession, threshold: Int, manual: Boolean,
+        progress: (Long, Long) -> Unit
+    ): Result<String> = withContext(Dispatchers.IO) {
         mutex.withLock {
-            vaultEngine.compact()
+            if (!checkEnvironment()) Result.failure(SecurityException("Environment not supported"))
+            else vaultEngine.compact(session, threshold, manual, progress)
         }
     }
-    
+
     /**
      * Get entry count
      */
