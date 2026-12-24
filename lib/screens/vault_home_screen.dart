@@ -676,7 +676,22 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
     }
   }
 
-  Future<void> _showExportDialog() async {
+  Future<void> _chooseKdf() async {
+    try {
+      final approval = await VaultChannel.chooseVaultKdf();
+      if (mounted && approval != null) {
+        await _showPasswordDialog(kdfApproval: approval);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(e is PlatformException ? e.message ?? 'Upgrade unavailable' : 'Upgrade unavailable'),
+        ));
+      }
+    }
+  }
+
+  Future<void> _showPasswordDialog({String? kdfApproval}) async {
     final passwordController = TextEditingController();
     bool obscure = true;
 
@@ -690,9 +705,9 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
             borderRadius: BorderRadius.circular(16),
             side: BorderSide(color: CyberpunkTheme.neonGreen.withOpacity(0.3)),
           ),
-          title: const Text(
-            'EXPORT VAULT',
-            style: TextStyle(
+          title: Text(
+            kdfApproval == null ? 'EXPORT VAULT' : 'UPGRADE KDF',
+            style: const TextStyle(
               color: CyberpunkTheme.neonGreen,
               letterSpacing: 2,
             ),
@@ -701,9 +716,11 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'Enter your password, confirm with biometrics, then choose a local folder.',
-                style: TextStyle(color: CyberpunkTheme.textSecondary),
+              Text(
+                kdfApproval != null
+                    ? 'Confirm your current password to apply the stronger Argon2id settings.'
+                    : 'Enter your password, confirm with biometrics, then choose a local folder.',
+                style: const TextStyle(color: CyberpunkTheme.textSecondary),
               ),
               const SizedBox(height: 16),
               CyberTextField(
@@ -729,8 +746,8 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
             ),
             TextButton(
               onPressed: () => Navigator.pop(context, true),
-              child: const Text('EXPORT',
-                  style: TextStyle(color: CyberpunkTheme.neonGreen)),
+              child: Text(kdfApproval == null ? 'EXPORT' : 'UPGRADE',
+                  style: const TextStyle(color: CyberpunkTheme.neonGreen)),
             ),
           ],
         ),
@@ -783,6 +800,16 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
               content: Text('Password required'),
               backgroundColor: CyberpunkTheme.error),
         );
+      }
+      return;
+    }
+
+    if (kdfApproval != null) {
+      final ok = await VaultChannel.upgradeVaultKdf(kdfApproval, password);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(ok ? 'Argon2id upgraded. Your password is unchanged.' : 'Upgrade cancelled'),
+        ));
       }
       return;
     }
@@ -1620,10 +1647,20 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
                   } else if (value == 'change_password') {
                     _showChangePasswordDialog();
                   } else if (value == 'export') {
-                    _showExportDialog();
+                    _showPasswordDialog();
+                  } else if (value == 'upgrade_kdf') {
+                    _chooseKdf();
                   }
                 },
                 itemBuilder: (context) => [
+                  const PopupMenuItem(
+                    value: 'upgrade_kdf',
+                    child: Row(children: [
+                      Icon(Icons.shield_outlined, size: 20, color: CyberpunkTheme.neonGreen),
+                      SizedBox(width: 12),
+                      Text('Upgrade KDF', style: TextStyle(color: CyberpunkTheme.textPrimary)),
+                    ]),
+                  ),
                   PopupMenuItem(
                     value: 'change_password',
                     child: Row(

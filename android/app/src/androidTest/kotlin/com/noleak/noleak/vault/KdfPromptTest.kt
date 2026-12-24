@@ -33,8 +33,15 @@ class KdfPromptTest {
             instrumentation.waitForIdleSync()
             runBlocking {
                 withTimeout(10_000L) {
-                    suspend fun select(path: String?, buttonId: Int): KdfProfile? {
-                        val answer = async(Dispatchers.Main) { prompt.choose(host, plan, path) }
+                    suspend fun select(
+                        path: String?, buttonId: Int, manual: Boolean = false
+                    ): KdfProfile? {
+                        val answer = async(Dispatchers.Main) {
+                            if (manual) {
+                                val slow = KdfPlan.recommend(auto, auto.bytes, 1800)
+                                prompt.choose(host, slow, path, slow.choices(auto.bytes))
+                            } else prompt.choose(host, plan, path)
+                        }
                         withContext(Dispatchers.Main) {
                             val button = WindowInspector.getGlobalWindowViews()
                                 .mapNotNull { it.findViewById<Button>(buttonId) }.single()
@@ -51,6 +58,9 @@ class KdfPromptTest {
                     withContext(Dispatchers.Main) {
                         assertEquals(auto, prompt.choose(host, plan, file.path))
                     }
+                    // Manual selection must work despite slow timing and an earlier decline.
+                    assertEquals(higher, select(null, android.R.id.button1, manual = true))
+                    assertEquals(higher, select(file.path, android.R.id.button1, manual = true))
                     val cancelled = async(Dispatchers.Main) { prompt.choose(host, plan) }
                     withContext(Dispatchers.Main) { host.finish() }
                     assertNull(cancelled.await())

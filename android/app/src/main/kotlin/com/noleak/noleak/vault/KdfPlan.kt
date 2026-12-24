@@ -7,6 +7,14 @@ data class KdfProfile(val bytes: Int, val passes: Int) {
 data class UnlockSession(val path: String, val generation: Long, val mutation: Long)
 
 data class KdfPlan(val baseline: KdfProfile, val stronger: KdfProfile? = null) {
+    // Manual choices ignore timing, never the device ceiling or either stored cost.
+    fun choices(deviceBytes: Int): List<KdfProfile> =
+        listOf(64, 128, 256).flatMap { mib ->
+            listOf(3, 4).map { KdfProfile(mib * 1024 * 1024, it) }
+        }.filter {
+            it.bytes in baseline.bytes..deviceBytes && it.passes >= baseline.passes && it != baseline
+        }.sortedByDescending { it == stronger }
+
     companion object {
         // A conservative latency estimate, not a guarantee. The unlock sample
         // includes verification and I/O. Never benchmark unauthenticated headers.

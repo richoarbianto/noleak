@@ -1,6 +1,8 @@
 package com.noleak.noleak.vault
 
 import android.app.AlertDialog
+import android.widget.ArrayAdapter
+import android.widget.Spinner
 import android.content.Context
 import android.os.Build
 import android.view.MotionEvent
@@ -26,23 +28,32 @@ class KdfPrompt(context: Context) {
         }
     }
 
-    suspend fun choose(host: FragmentActivity, plan: KdfPlan, path: String? = null): KdfProfile? {
-        val target = plan.stronger ?: return plan.baseline
-        if (path != null && target.description in
+    suspend fun choose(host: FragmentActivity, plan: KdfPlan, path: String? = null,
+                       manual: List<KdfProfile>? = null): KdfProfile? {
+        val options = manual ?: listOfNotNull(plan.stronger)
+        val target = options.firstOrNull() ?: return plan.baseline
+        if (manual == null && path != null && target.description in
             declined.getStringSet(File(path).name, emptySet()).orEmpty()) {
             return plan.baseline
         }
         if (!inForeground(host)) return null
         val creating = path == null
-        val title = if (creating) "Choose unlock protection" else "Upgrade unlock protection?"
+        val builder = AlertDialog.Builder(host, android.R.style.Theme_Material_Dialog_Alert)
+        val picker = if (options.size > 1) Spinner(builder.context, Spinner.MODE_DROPDOWN).apply {
+            adapter = ArrayAdapter(builder.context, android.R.layout.simple_spinner_dropdown_item,
+                options.map { it.description + if (it == plan.stronger) " (recommended)" else "" })
+            filterTouchesWhenObscured = true
+            builder.setView(this)
+        } else null
         val message = (if (creating) "Automatic" else "Current") + " · " + plan.baseline.description +
-            "\nStronger · " + target.description +
-            "\n\nStronger Argon2id settings make password guesses more expensive. Unlocking may take longer." +
-            (if (target.bytes > plan.baseline.bytes) " Devices with less memory may not open new backups." else "") +
-            (if (creating) "" else "\n\nYour password stays the same. Older backups are unchanged.") +
-            "\n\nYou cannot lower these settings later."
-        val dialog = AlertDialog.Builder(host, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle(title)
+            (if (picker != null) "" else "\n" +
+                (if (target == plan.stronger) "Recommended" else "Manual") + " · " + target.description) +
+            "\n\nStronger settings slow password guessing and may increase unlock time." +
+            (if (options.any { it.bytes > plan.baseline.bytes }) " Lower-memory devices may not open new backups." else "") +
+            (if (creating) "" else "\n\nYour password and older backups stay unchanged.") +
+            "\n\nYou cannot lower these settings later." +
+            (if (picker != null) "\n\nChoose a stronger profile below." else "")
+        val dialog = builder.setTitle(if (creating) "Choose Argon2id KDF" else "Upgrade Argon2id KDF?")
             .setMessage(message)
             .setPositiveButton(if (creating) "Use stronger" else "Upgrade", null)
             .setNegativeButton(if (creating) "Use automatic" else "Keep current", null)
@@ -67,7 +78,7 @@ class KdfPrompt(context: Context) {
                             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                                 event.flags and MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED != 0
                         }
-                        setOnClickListener { finish(target) }
+                        setOnClickListener { finish(options.getOrNull(picker?.selectedItemPosition ?: 0)) }
                     }
                     dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { finish(plan.baseline) }
                 }

@@ -209,6 +209,17 @@ class VaultChannel {
       final reply =
           await _channel.invokeMethod<Object>('authenticateVaultUnlock');
       if (reply is! String || reply.isEmpty) return reply == true;
+      return await upgradeVaultKdf(reply, passphrase);
+    } finally {
+      passphrase.fillRange(0, passphrase.length, 0);
+    }
+  }
+
+  static Future<String?> chooseVaultKdf() =>
+      _channel.invokeMethod<String>('chooseVaultKdf');
+
+  static Future<bool> upgradeVaultKdf(String reply, Uint8List passphrase) async {
+    try {
       return await _channel.invokeMethod<bool>('upgradeVaultKdf', {
             'id': reply,
             'password': passphrase,

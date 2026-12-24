@@ -79,6 +79,12 @@ class VaultStorageTest {
         val low = 64 * 1024 * 1024
         val high = 4 * low
         val auto = KdfProfile(low, 3)
+        val slow = KdfPlan.recommend(auto, low, 1800)
+        assertNull(slow.stronger)
+        assertEquals(listOf(KdfProfile(low, 4)), slow.choices(low))
+        assertEquals(5, slow.choices(high).size)
+        assertTrue(KdfPlan(KdfProfile(high, 4)).choices(high).isEmpty())
+        assertTrue(KdfPlan(KdfProfile(low, 4)).choices(high).all { it.passes == 4 && it.bytes > low })
         assertEquals(KdfProfile(low, 4), KdfPlan.recommend(auto, low, 750).stronger)
         assertNull(KdfPlan.recommend(auto, low, 751).stronger)
         assertNull(KdfPlan.recommend(auto, low, 0).stronger)

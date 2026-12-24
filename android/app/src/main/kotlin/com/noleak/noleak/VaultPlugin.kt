@@ -429,6 +429,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             "listFiles" -> handleListFiles(result)
             "authenticateBiometric" -> handleAuthenticateBiometric(result)
             "authenticateVaultUnlock" -> handleAuthenticateBiometric(result, forUnlock = true)
+            "chooseVaultKdf" -> chooseVaultKdf(result)
             "upgradeVaultKdf" -> handleUpgradeVaultKdf(call, result)
             // Video methods
             "openVideo" -> handleOpenVideo(call, result)
@@ -494,7 +495,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 check(vaultBridge.checkEnvironment()) { "Environment not supported" }
                 engine.creationPlan()
             }
-            val selected = kdfPrompt.choose(host, plan)
+            val selected = kdfPrompt.choose(host, plan, manual = plan.choices(plan.baseline.bytes))
             if (selected == null || activity !== host || !KdfPrompt.inForeground(host)) {
                 result.error("CANCELLED", "Vault creation cancelled.", null)
                 null
@@ -1718,6 +1719,43 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             }
         } catch (e: Exception) {
             reportVaultFailure(e, result, "OPEN_FAILED")
+        }
+    }
+
+    private fun chooseVaultKdf(result: MethodChannel.Result) {
+        approvedKdf = null
+        val host = activity as? FragmentActivity
+        val session = engine.getCurrentVaultPath()?.let { engine.unlockSession(it) }
+        if (host == null || session == null || pendingUnlock != null) {
+            result.error("AUTH_FAILED", "Unlock your vault first.", null)
+            return
+        }
+        scope.launch {
+            try {
+                val (plan, choices) = withContext(Dispatchers.IO) { engine.manualChoices(session) }
+                if (choices.isEmpty()) {
+                    result.error("KDF_LIMIT", "Current profile: ${plan.baseline.description}. No higher profile is available on this device.", null)
+                    return@launch
+                }
+                val selected = kdfPrompt.choose(host, plan, session.path, choices)
+                if (selected == null || selected !in choices) {
+                    result.success(null)
+                    return@launch
+                }
+                secureKeyManager.authenticateWithBiometric(host, onSuccess = {
+                    if (activity !== host || !KdfPrompt.inForeground(host) ||
+                        session != engine.unlockSession(session.path)) {
+                        result.error("AUTH_FAILED", "Unlock session expired.", null)
+                    } else {
+                        val approval = ApprovedKdf(session, selected,
+                            expires = android.os.SystemClock.elapsedRealtime() + 90_000L)
+                        approvedKdf = approval
+                        result.success(approval.id)
+                    }
+                }, onError = { result.error("AUTH_FAILED", it, null) })
+            } catch (e: Exception) {
+                reportVaultFailure(e, result, "UPGRADE_FAILED")
+            }
         }
     }
 

@@ -363,6 +363,13 @@ class VaultEngine private constructor(private val context: Context) {
     }
 
     @Synchronized
+    fun manualChoices(session: UnlockSession): Pair<KdfPlan, List<KdfProfile>> {
+        val plan = upgradePlan(session)
+            ?: error("Cannot upgrade now. Check available memory and finish any pending imports.")
+        return plan to plan.choices(deviceProfile().bytes)
+    }
+
+    @Synchronized
     fun upgradeKdf(session: UnlockSession, password: ByteArray, target: KdfProfile): Result<Unit> {
         if (unlockSession(session.path) != session || !nativeReady() ||
             nativeStreamingListPending()?.isNotEmpty() == true) {
