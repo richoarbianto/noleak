@@ -1322,7 +1322,7 @@ int vault_create(const char *path, const uint8_t *passphrase, size_t pass_len) {
 static int selectable_profile(uint32_t memory, uint32_t iterations) {
   return (memory == VAULT_KDF_MEM_LOW || memory == VAULT_KDF_MEM_MEDIUM ||
           memory == VAULT_KDF_MEM_HIGH) &&
-         (iterations == 3 || iterations == 4);
+         vault_kdf_params_valid(memory, iterations, VAULT_KDF_PARALLEL_EFFECTIVE);
 }
 
 int vault_create_profile(const char *path, const uint8_t *passphrase,

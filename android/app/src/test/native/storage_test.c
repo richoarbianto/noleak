@@ -286,16 +286,19 @@ int main(void) {
         VAULT_ERR_INVALID_PARAM);
   CHECK(vault_create_profile("new.dat", PASS(original), medium, 4) ==
         VAULT_ERR_INVALID_PARAM);
-  OK(vault_create_profile("new.dat", PASS(original), low, 4));
+  CHECK(vault_create_profile("new.dat", PASS(original), low, 13) ==
+        VAULT_ERR_INVALID_PARAM);
+  OK(vault_create_profile("new.dat", PASS(original), low, 12));
   OK(vault_open("new.dat", PASS(original)));
-  CHECK(g_vault.kdf_mem == low && g_vault.kdf_iter == 4);
+  CHECK(g_vault.kdf_mem == low && g_vault.kdf_iter == 12);
+  CHECK(vault_upgrade_kdf(PASS(original), low, 11) == VAULT_ERR_INVALID_PARAM);
   vault_close();
   OK(vault_open(active, PASS(original)));
   fingerprint(active, hash);
   CHECK(vault_upgrade_kdf(PASS(changed), low, 4) == VAULT_ERR_AUTH_FAIL);
   CHECK(vault_upgrade_kdf(PASS(original), low, 3) == VAULT_ERR_INVALID_PARAM);
   CHECK(vault_upgrade_kdf(PASS(original), medium, 4) == VAULT_ERR_INVALID_PARAM);
-  CHECK(vault_upgrade_kdf(PASS(original), low, 12) == VAULT_ERR_INVALID_PARAM);
+  CHECK(vault_upgrade_kdf(PASS(original), low, 13) == VAULT_ERR_INVALID_PARAM);
   vault_interrupt_copies(1);
   CHECK(vault_upgrade_kdf(PASS(original), low, 4) == VAULT_ERR_NOT_OPEN);
   vault_interrupt_copies(0);
@@ -341,8 +344,20 @@ int main(void) {
   vault_close();
   OK(vault_open(active, PASS(original)));
   CHECK(vault_ready() && g_vault.kdf_mem == medium && g_vault.kdf_iter == 4);
-  CHECK(vault_upgrade_kdf(PASS(original), low, 4) == VAULT_ERR_INVALID_PARAM);
+  CHECK(vault_upgrade_kdf(PASS(original), low, 12) == VAULT_ERR_INVALID_PARAM);
+  OK(vault_upgrade_kdf(PASS(original), medium, 7));
+  OK(vault_upgrade_kdf(PASS(original), medium, 12));
+  vault_close();
+  OK(vault_open(active, PASS(original)));
+  CHECK(g_vault.kdf_mem == medium && g_vault.kdf_iter == 12);
+  fingerprint(active, hash);
+  vault_set_kdf_profile_by_ram(8192, 2048, 0, 1);
+  CHECK(vault_upgrade_kdf(PASS(original), VAULT_KDF_MEM_HIGH, 11) ==
+        VAULT_ERR_INVALID_PARAM);
+  CHECK(vault_upgrade_kdf(PASS(original), medium, 12) == VAULT_ERR_INVALID_PARAM);
+  unchanged(hash);
   check_files(id, video);
+  puts("PASS manual 7 and 12 passes, reopen, reject 13 and mixed downgrades");
   vault_close();
   OK(vault_open(backup, PASS(original)));
   CHECK(g_vault.kdf_mem == low && g_vault.kdf_iter == 3);

@@ -81,10 +81,19 @@ class VaultStorageTest {
         val auto = KdfProfile(low, 3)
         val slow = KdfPlan.recommend(auto, low, 1800)
         assertNull(slow.stronger)
-        assertEquals(listOf(KdfProfile(low, 4)), slow.choices(low))
-        assertEquals(5, slow.choices(high).size)
-        assertTrue(KdfPlan(KdfProfile(high, 4)).choices(high).isEmpty())
-        assertTrue(KdfPlan(KdfProfile(low, 4)).choices(high).all { it.passes == 4 && it.bytes > low })
+        assertEquals((4..12).map { KdfProfile(low, it) }, slow.choices(low))
+        assertEquals(29, slow.choices(high).size)
+        for (passes in 3..12) {
+            val current = KdfProfile(high, passes)
+            assertEquals(((passes + 1)..12).map { current.copy(passes = it) },
+                KdfPlan(current).choices(high))
+            val lower = current.copy(bytes = low)
+            assertTrue(KdfPlan(lower).choices(high).all {
+                it.passes in passes..12 && it.bytes >= low && it != lower
+            })
+        }
+        val fast = KdfPlan.recommend(auto, high, 100)
+        assertEquals(KdfProfile(high, 4), fast.choices(high).first())
         assertEquals(KdfProfile(low, 4), KdfPlan.recommend(auto, low, 750).stronger)
         assertNull(KdfPlan.recommend(auto, low, 751).stronger)
         assertNull(KdfPlan.recommend(auto, low, 0).stronger)
@@ -98,16 +107,17 @@ class VaultStorageTest {
     @Test fun selectedCreationAndUpgradeKeepPasswordAndInvalidateOldSession() {
         val plan = engine.creationPlan()
         assertEquals(3, plan.baseline.passes)
-        val target = plan.baseline.copy(passes = 4)
+        val target = plan.baseline.copy(passes = 12)
         engine.createAtPath(backup.path, first, target).getOrThrow()
         engine.openAtPath(backup.path, first).getOrThrow()
-        assertEquals(4L, engine.getKdfInfo()["opslimit"])
+        assertEquals(12L, engine.getKdfInfo()["opslimit"])
         engine.close()
         engine.openAtPath(active.path, first).getOrThrow()
         val stale = checkNotNull(engine.unlockSession(active.path))
         engine.close()
         engine.openAtPath(active.path, first).getOrThrow()
         val live = checkNotNull(engine.unlockSession(active.path))
+        assertTrue(target in engine.manualChoices(live).second)
         val original = active.readBytes()
         assertTrue(engine.upgradeKdf(stale, first, target).isFailure)
         assertTrue(engine.upgradeKdf(live, second, target).isFailure)
@@ -117,13 +127,13 @@ class VaultStorageTest {
         assertTrue(engine.upgradeKdf(live, first, target).isFailure)
         engine.close()
         engine.openAtPath(active.path, first).getOrThrow()
-        assertEquals(4L, engine.getKdfInfo()["opslimit"])
+        assertEquals(12L, engine.getKdfInfo()["opslimit"])
         val reopened = checkNotNull(engine.unlockSession(active.path))
         assertTrue(engine.upgradeKdf(reopened, first, plan.baseline).isFailure)
         engine.changePassword(first, second).getOrThrow()
         engine.close()
         engine.openAtPath(active.path, second).getOrThrow()
-        assertEquals(4L, engine.getKdfInfo()["opslimit"])
+        assertEquals(12L, engine.getKdfInfo()["opslimit"])
     }
 
     @Test fun newPassphrasesCheckedAtBothBoundaries() {

@@ -10,12 +10,13 @@ data class KdfPlan(val baseline: KdfProfile, val stronger: KdfProfile? = null) {
     // Manual choices ignore timing, never the device ceiling or either stored cost.
     fun choices(deviceBytes: Int): List<KdfProfile> =
         listOf(64, 128, 256).flatMap { mib ->
-            listOf(3, 4).map { KdfProfile(mib * 1024 * 1024, it) }
+            (3..12).map { KdfProfile(mib * 1024 * 1024, it) }
         }.filter {
             it.bytes in baseline.bytes..deviceBytes && it.passes >= baseline.passes && it != baseline
         }.sortedByDescending { it == stronger }
 
     companion object {
+        // Values above four passes are manual only.
         // A conservative latency estimate, not a guarantee. The unlock sample
         // includes verification and I/O. Never benchmark unauthenticated headers.
         fun recommend(current: KdfProfile, deviceBytes: Int, elapsedMs: Long): KdfPlan {

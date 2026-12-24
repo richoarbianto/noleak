@@ -3,6 +3,9 @@ package com.noleak.noleak.vault
 import android.content.Intent
 import android.view.inspector.WindowInspector
 import android.widget.Button
+import android.widget.Spinner
+import android.view.ViewGroup
+import androidx.core.view.descendants
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import com.noleak.noleak.MainActivity
@@ -45,6 +48,13 @@ class KdfPromptTest {
                         withContext(Dispatchers.Main) {
                             val button = WindowInspector.getGlobalWindowViews()
                                 .mapNotNull { it.findViewById<Button>(buttonId) }.single()
+                            if (manual) {
+                                val picker = (button.rootView as ViewGroup).descendants
+                                    .filterIsInstance<Spinner>().single()
+                                assertEquals(9, picker.count)
+                                assertTrue(picker.getItemAtPosition(8).toString().contains("12 passes"))
+                                picker.setSelection(8)
+                            }
                             if (buttonId == android.R.id.button1) assertTrue(button.filterTouchesWhenObscured)
                             assertTrue(button.performClick())
                         }
@@ -59,8 +69,10 @@ class KdfPromptTest {
                         assertEquals(auto, prompt.choose(host, plan, file.path))
                     }
                     // Manual selection must work despite slow timing and an earlier decline.
-                    assertEquals(higher, select(null, android.R.id.button1, manual = true))
-                    assertEquals(higher, select(file.path, android.R.id.button1, manual = true))
+                    val maximum = auto.copy(passes = 12)
+                    assertEquals(maximum, select(null, android.R.id.button1, manual = true))
+                    assertEquals(maximum, select(file.path, android.R.id.button1, manual = true))
+                    assertEquals(auto, select(null, android.R.id.button2, manual = true))
                     val cancelled = async(Dispatchers.Main) { prompt.choose(host, plan) }
                     withContext(Dispatchers.Main) { host.finish() }
                     assertNull(cancelled.await())

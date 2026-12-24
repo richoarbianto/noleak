@@ -178,7 +178,8 @@ class VaultEngine private constructor(private val context: Context) {
         val totalRamMb: Long,
         val availableRamMb: Long,
         val isLowRam: Boolean,
-        val is64Bit: Boolean
+        val is64Bit: Boolean,
+        val underPressure: Boolean
     )
 
     private fun getMemoryProfileInput(): MemoryProfileInput {
@@ -190,10 +191,11 @@ class VaultEngine private constructor(private val context: Context) {
                 totalRamMb = memInfo.totalMem / (1024 * 1024),
                 availableRamMb = memInfo.availMem / (1024 * 1024),
                 isLowRam = activityManager.isLowRamDevice || memInfo.lowMemory,
-                is64Bit = android.os.Process.is64Bit()
+                is64Bit = android.os.Process.is64Bit(),
+                underPressure = memInfo.lowMemory
             )
         } catch (e: Exception) {
-            MemoryProfileInput(0, 0, true, false)
+            MemoryProfileInput(0, 0, true, false, true)
         }
     }
 
@@ -356,9 +358,14 @@ class VaultEngine private constructor(private val context: Context) {
     @Synchronized
     fun upgradePlan(session: UnlockSession): KdfPlan? {
         if (unlockSession(session.path) != session || !nativeReady() ||
-            nativeStreamingListPending()?.isNotEmpty() == true || configureKdfProfile().isLowRam) return null
+            nativeStreamingListPending()?.isNotEmpty() == true) return null
+        val memory = configureKdfProfile()
+        if (memory.underPressure) return null
         val info = nativeGetKdfInfo() ?: return null
         val current = KdfProfile(info[0].toInt(), info[1].toInt())
+        // A low-RAM device keeps its 64 MiB ceiling and receives no automatic
+        // suggestion. More passes at that tier remain available by request.
+        if (memory.isLowRam) return KdfPlan(current)
         return KdfPlan.recommend(current, info[4].toInt(), openDurationMs)
     }
 
@@ -375,7 +382,7 @@ class VaultEngine private constructor(private val context: Context) {
             nativeStreamingListPending()?.isNotEmpty() == true) {
             return Result.failure(VaultException.fromCode(VAULT_ERR_STATE_MISMATCH))
         }
-        if (configureKdfProfile().isLowRam || target.bytes > deviceProfile().bytes) {
+        if (configureKdfProfile().underPressure || target.bytes > deviceProfile().bytes) {
             return Result.failure(VaultException("Not enough available memory to upgrade.", VAULT_ERR_IO))
         }
         val copy = password.copyOf()

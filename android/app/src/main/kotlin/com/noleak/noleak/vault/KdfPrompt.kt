@@ -40,19 +40,20 @@ class KdfPrompt(context: Context) {
         val creating = path == null
         val builder = AlertDialog.Builder(host, android.R.style.Theme_Material_Dialog_Alert)
         val picker = if (options.size > 1) Spinner(builder.context, Spinner.MODE_DROPDOWN).apply {
-            adapter = ArrayAdapter(builder.context, android.R.layout.simple_spinner_dropdown_item,
-                options.map { it.description + if (it == plan.stronger) " (recommended)" else "" })
+            adapter = ArrayAdapter(builder.context, android.R.layout.simple_spinner_item,
+                options.map { it.description + if (it == plan.stronger) " (recommended)" else "" }
+            ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
             filterTouchesWhenObscured = true
             builder.setView(this)
         } else null
         val message = (if (creating) "Automatic" else "Current") + " · " + plan.baseline.description +
             (if (picker != null) "" else "\n" +
                 (if (target == plan.stronger) "Recommended" else "Manual") + " · " + target.description) +
-            "\n\nStronger settings slow password guessing and may increase unlock time." +
+            "\n\nMore passes slow password guessing and can make unlocking much slower." +
             (if (options.any { it.bytes > plan.baseline.bytes }) " Lower-memory devices may not open new backups." else "") +
             (if (creating) "" else "\n\nYour password and older backups stay unchanged.") +
             "\n\nYou cannot lower these settings later." +
-            (if (picker != null) "\n\nChoose a stronger profile below." else "")
+            (if (picker != null) "\n\nTap below to choose up to 12 passes." else "")
         val dialog = builder.setTitle(if (creating) "Choose Argon2id KDF" else "Upgrade Argon2id KDF?")
             .setMessage(message)
             .setPositiveButton(if (creating) "Use stronger" else "Upgrade", null)
