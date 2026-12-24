@@ -30,7 +30,7 @@
 
 ## Status
 
-NoLeak is an Android-only project under active development. The current application version is `1.0.3` (`versionCode 1003`) and requires Android 7.0/API 24 or newer.
+NoLeak is an Android-only project under active development. The current application version is `1.0.4` (`versionCode 1004`) and requires Android 7.0/API 24 or newer.
 
 Packaged releases are available from [GitHub Releases](https://github.com/richoarbianto/noleak/releases/latest).
 
@@ -50,7 +50,7 @@ NoLeak has no cloud sync, remote account, server-side recovery, or passphrase re
 ### File and folder management
 
 - Import individual files through Android's Storage Access Framework (SAF).
-- Recursively import folders while preserving their relative structure.
+- Recursively import folders while preserving their relative structure. NoLeak uses temporary folder access and releases saved read grants from earlier versions on startup.
 - Create virtual folders inside a vault.
 - Search, rename, move, copy, export, and delete files.
 - Rename or recursively delete folders and their contents.

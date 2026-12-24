@@ -1,6 +1,7 @@
 package com.noleak.noleak
 
 import android.app.Activity
+import android.content.ContentResolver
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -248,6 +249,9 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         securityManager = SecurityManager.getInstance(context)
         secureKeyManager = SecureKeyManager(context)
         safFileHandler = SafFileHandler(context)
+        scope.launch(Dispatchers.IO) {
+            releaseLegacyFolderGrants(context.contentResolver)
+        }
         cleanupStalePlaintextCache(context.cacheDir)
         cleanupStaleEncryptedVaultTemps(
             context.cacheDir,
@@ -510,6 +514,23 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         currentActivity.startActivityForResult(intent, PICK_FILE_REQUEST)
     }
 
+    // Older releases persisted read access even though each import uses a fresh picker.
+    private fun releaseLegacyFolderGrants(resolver: ContentResolver) {
+        val grants = try {
+            resolver.persistedUriPermissions
+        } catch (_: SecurityException) {
+            return
+        }
+        for (grant in grants) {
+            if (!grant.isReadPermission || !DocumentsContract.isTreeUri(grant.uri)) continue
+            try {
+                resolver.releasePersistableUriPermission(grant.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: SecurityException) {
+                // Android may have revoked this grant since the list was read.
+            }
+        }
+    }
+
     private fun handlePickFolder(result: MethodChannel.Result) {
         val currentActivity = activity
         if (currentActivity == null) {
@@ -519,13 +540,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
 
         pendingFolderResult = result
 
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-            addFlags(
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
-                    Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
-            )
-        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
 
         isAwaitingActivityResult = true
         currentActivity.startActivityForResult(intent, PICK_FOLDER_REQUEST)
@@ -1569,13 +1584,6 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 if (ctx == null) {
                     result?.success(null)
                     return true
-                }
-                try {
-                    ctx.contentResolver.takePersistableUriPermission(
-                        uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    )
-                } catch (_: Exception) {
                 }
                 val name = DocumentFile.fromTreeUri(ctx, uri)?.name ?: "folder"
                 result?.success(
