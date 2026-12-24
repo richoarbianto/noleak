@@ -249,6 +249,10 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                     "Not enough memory for this vault's stored Argon2id profile",
                     mapOf("requiredByStoredProfile" to true)
                 )
+            error is VaultException && error.errorCode == VaultEngine.VAULT_ERR_STATE_MISMATCH ->
+                result.error("VAULT_UNVERIFIED", error.message, null)
+            error is VaultException && error.errorCode == VaultEngine.VAULT_ERR_NO_SPACE ->
+                result.error("NO_SPACE", error.message, null)
             error is VaultException && error.isCorrupted() ->
                 result.error("CORRUPTED", "Vault file is corrupted", null)
             else -> result.error(defaultCode, error.message ?: "Vault operation failed", null)
@@ -1408,8 +1412,16 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         val fileId = fileIdList.map { it.toByte() }.toByteArray()
         SecureLog.d("VaultPlugin", "handleExportFile: exporting file ${fileIdList.take(4)}..., name=$suggestedName")
         
+        val engine = VaultEngine.getInstance(activity ?: return result.error("NO_ACTIVITY", "No activity", null))
+        val path = engine.getCurrentVaultPath()
+        val token = path?.let { engine.beginVaultExport(it).getOrNull() }
+        if (path == null || token == null) {
+            result.error("VAULT_UNVERIFIED", "Reopen the vault before exporting.", null)
+            return
+        }
         launchPicker(EXPORT_FILE_REQUEST, LocalPicker.EXPORT, result, false) { folder ->
-            exportFileToUri(fileId, folder, suggestedName)
+            engine.isVaultExportCurrent(path, token) &&
+                exportFileToUri(fileId, folder, suggestedName, path, token)
         }
     }
 
@@ -1462,13 +1474,15 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
 
     private fun cleanupStaleEncryptedVaultTemps(cacheDir: File, vaultDir: File) {
         cacheDir.listFiles()?.forEach { file ->
-            if (file.isFile && file.name.startsWith("vault_import_") &&
+            if (file.isFile && (file.name.startsWith("vault_import_") ||
+                    file.name.startsWith("vault_export_")) &&
                 file.name.endsWith(".tmp")) {
                 file.delete()
             }
         }
         vaultDir.listFiles()?.forEach { file ->
             if (file.isFile && (file.name.endsWith(".dat.tmp") ||
+                    file.name.startsWith(".import_") && file.name.endsWith(".tmp") ||
                     file.name.endsWith(".import.tmp"))) {
                 file.delete()
             }
@@ -1609,6 +1623,9 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         scope.launch {
             val value = try {
                 picker.onSelected(document)
+            } catch (e: VaultException) {
+                reportVaultFailure(e, picker.result, "DOCUMENT_ERROR")
+                return@launch
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -1624,7 +1641,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         return true
     }
 
-    private suspend fun exportFileToUri(fileId: ByteArray, folder: LocalDocument, name: String): Boolean {
+    private suspend fun exportFileToUri(fileId: ByteArray, folder: LocalDocument, name: String, path: String, token: LongArray): Boolean {
         val ctx = activity ?: return false
         var created: LocalDocument? = null
         var bytesWritten = 0L
@@ -1682,6 +1699,9 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                         } finally {
                             SafFileHandler.secureZeroize(data)
                         }
+                    }
+                    if (!VaultEngine.getInstance(ctx).isVaultExportCurrent(path, token)) {
+                        throw IOException("Vault changed during export")
                     }
                     if (bytesWritten != totalBytes) {
                         throw IllegalStateException("Export size mismatch")
@@ -1880,6 +1900,12 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                     return null
                 }
             
+            if (kdfInfo["retirementPending"] == true) {
+                throw VaultException(
+                    "Backup metadata is inconsistent. Reopen the original vault and export a fresh backup.",
+                    VaultEngine.VAULT_ERR_STATE_MISMATCH
+                )
+            }
             val metadata = vaultRegistry.addImportedVault(tempFile.absolutePath)
             if (metadata == null) {
                 SecureLog.e("VaultPlugin", "importVaultFileFromUri: failed to create registry entry")
@@ -1906,59 +1932,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             // SECURITY: Clean up temp file on exception
             if (!imported) runCatching { vaultEngine.secureWipeFile(tempFile.absolutePath) }
             emitProgress(bytesCopied, totalBytes, err = "Import failed")
-            null
-        }
-    }
-    
-    private suspend fun importVaultWithTitleFromUri(document: LocalDocument, title: String): Map<String, Any>? {
-        val ctx = activity ?: return null
-        val vaultEngine = VaultEngine.getInstance(ctx)
-        val totalBytes = safFileHandler.getFileSize(document)
-        var bytesCopied = 0L
-        
-        if (!securityManager.isEnvironmentSecure()) return null
-        
-        // SECURITY: Declare tempFile outside try for cleanup in catch
-        val tempFile = vaultRegistry.createImportTempFile()
-        var imported = false
-        
-        // Helper to emit progress on main thread
-        suspend fun emitProgress(bytes: Long, total: Long, complete: Boolean = false, err: String? = null) {
-            withContext(Dispatchers.Main) {
-                emitTransferProgress("import_vault", bytes, total, complete, err)
-            }
-        }
-        
-        return try {
-            emitProgress(bytesCopied, totalBytes)
-            bytesCopied = copyUriToFileWithSpaceReserve(document, tempFile, totalBytes) { copied, total ->
-                emitProgress(copied, total)
-            }
-            
-            // Add to registry
-            val metadata = vaultRegistry.addImportedVault(tempFile.absolutePath)
-            if (metadata == null) {
-                vaultEngine.secureWipeFile(tempFile.absolutePath)
-                return null
-            }
-            imported = true
-            // Emit final progress with actual size
-            val finalSize = metadata.sizeBytes
-            emitProgress(finalSize, finalSize, complete = true)
-            mapOf(
-                "id" to metadata.id,
-                "filename" to metadata.filename,
-                "createdAt" to metadata.createdAt,
-                "sizeBytes" to metadata.sizeBytes
-            )
-        } catch (e: Exception) {
-            // SECURITY: Clean up temp file on exception
-            if (e is CancellationException) {
-                if (!imported) runCatching { vaultEngine.secureWipeFile(tempFile.absolutePath) }
-                throw e
-            }
-            if (!imported) runCatching { vaultEngine.secureWipeFile(tempFile.absolutePath) }
-            emitProgress(bytesCopied, totalBytes, err = "Import failed")
+            if (e is VaultException) throw e
             null
         }
     }
@@ -2285,10 +2259,6 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             result.error("EXPORT_UNAVAILABLE", "Cannot start vault export", null)
             return
         }
-        vaultExportError(path)?.let { (code, message) ->
-            result.error(code, message, null)
-            return
-        }
         val engine = VaultEngine.getInstance(host)
         val token = engine.beginVaultExport(path).getOrNull()
         if (token == null) {
@@ -2326,7 +2296,9 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
             return
         }
         launchPicker(IMPORT_VAULT_REQUEST, LocalPicker.FILE, result, false) { document ->
-            copyUriToVault(document)
+            val restored = withContext(Dispatchers.IO) { importVaultFileFromUri(document) != null }
+            if (restored) vaultBridge.closeVault()
+            restored
         }
     }
 
@@ -2339,14 +2311,19 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         if (!withContext(Dispatchers.IO) { vaultEngine.isVaultExportCurrent(vaultPath, exportToken) }) {
             return false
         }
-        val totalBytes = exportToken[1]
+        val snapshot = File(ctx.cacheDir, "vault_export_${java.util.UUID.randomUUID()}.tmp")
+        var totalBytes = 0L
         var bytesCopied = 0L
         var lastPercent = -1
 
         return try {
+            withContext(Dispatchers.IO) {
+                vaultEngine.cleanSnapshot(vaultPath, exportToken, snapshot)
+            }
+            totalBytes = snapshot.length()
             emitTransferProgress("export_vault", bytesCopied, totalBytes)
             val copied = withContext(Dispatchers.IO) {
-                FileInputStream(File(vaultPath)).use { input ->
+                FileInputStream(snapshot).use { input ->
                     val file = folder.createFile(ctx.contentResolver, "application/octet-stream", "vault_export.dat")
                     created = file
                     ctx.contentResolver.openOutputStream(file.uri)?.use { output ->
@@ -2375,7 +2352,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                     } ?: false
                 }
             }
-            val valid = copied && withContext(Dispatchers.IO) {
+            val valid = copied && bytesCopied == totalBytes && withContext(Dispatchers.IO) {
                 vaultEngine.isVaultExportCurrent(vaultPath, exportToken)
             }
             if (!valid) {
@@ -2397,47 +2374,11 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 created?.let { runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, it.uri) } }
             }
             emitTransferProgress("export_vault", bytesCopied, totalBytes, error = "Export failed")
+            if (e is VaultException || e is CancellationException) throw e
             false
-        }
-    }
-
-    private suspend fun copyUriToVault(document: LocalDocument): Boolean {
-        val ctx = activity ?: return false
-        val vaultEngine = VaultEngine.getInstance(ctx)
-        val vaultPath = vaultEngine.getVaultPath()
-        val totalBytes = safFileHandler.getFileSize(document)
-        var bytesCopied = 0L
-
-        if (!securityManager.isEnvironmentSecure()) return false
-
-        val destFile = File(vaultPath)
-        val tempFile = File(destFile.parentFile, "${destFile.name}.import.tmp")
-        
-        return try {
-            // Close current vault before replacing
-            vaultBridge.closeVault()
-            emitTransferProgress("import_vault", bytesCopied, totalBytes)
-            bytesCopied = copyUriToFileWithSpaceReserve(document, tempFile, totalBytes) { copied, total ->
-                emitTransferProgress("import_vault", copied, total)
-            }
-
-            if (!vaultEngine.replaceVaultFile(tempFile, destFile)) {
-                vaultEngine.secureWipeFile(tempFile.absolutePath)
-                return false
-            }
-            emitTransferProgress("import_vault", totalBytes, totalBytes, isComplete = true)
-            true
-        } catch (e: Exception) {
-            if (e is CancellationException) {
-                runCatching { vaultEngine.secureWipeFile(tempFile.absolutePath) }
-                throw e
-            }
-            // SECURITY: Clean up temp file on exception
-            try {
-                vaultEngine.secureWipeFile(tempFile.absolutePath)
-            } catch (_: Exception) {}
-            emitTransferProgress("import_vault", bytesCopied, totalBytes, error = "Import failed")
-            false
+        } finally {
+            snapshot.delete()
+            File(snapshot.path + ".tmp").delete()
         }
     }
 
@@ -2463,18 +2404,6 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                 "error" to error
             )
         )
-    }
-
-    private fun vaultExportError(path: String): Pair<String, String>? {
-        val ctx = activity ?: return "NO_ACTIVITY" to "No activity available"
-        val info = VaultEngine.getInstance(ctx).inspectVaultKdfInfo(path).getOrElse {
-            return "VAULT_INSPECTION_FAILED" to "Vault state could not be verified; export is blocked"
-        }
-        if (info["retirementPending"] == true) {
-            return "VAULT_CLEANUP_PENDING" to
-                "Vault credentials still need cleanup. Close and reopen the vault before exporting."
-        }
-        return null
     }
 
     private fun emitImportProgress(
@@ -2583,7 +2512,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
                             passwordRateLimiter.recordSuccess(limiterVaultId)
                             result.error(
                                 "PASSWORD_CHANGED_CLEANUP_PENDING",
-                                "Password changed. Close and reopen the vault before exporting; old credentials still need cleanup.",
+                                "Password changed. Reopen with the new password to finish local verification.",
                                 null
                             )
                         } else if (error is VaultException && error.isAuthError()) {
@@ -2725,7 +2654,7 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
         }
 
         launchPicker(IMPORT_VAULT_WITH_TITLE_REQUEST, LocalPicker.FILE, result) { document ->
-            withContext(Dispatchers.IO) { importVaultWithTitleFromUri(document, title) }
+            withContext(Dispatchers.IO) { importVaultFileFromUri(document) }
         }
     }
 
@@ -2760,8 +2689,11 @@ class VaultPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAwar
 
         scope.launch {
             // Run I/O operations on IO dispatcher to avoid ANR
-            val importResult = withContext(Dispatchers.IO) {
-                importVaultFileFromUri(document)
+            val importResult = try {
+                withContext(Dispatchers.IO) { importVaultFileFromUri(document) }
+            } catch (e: VaultException) {
+                reportVaultFailure(e, result, "IMPORT_FAILED")
+                return@launch
             }
             if (importResult != null) {
                 result.success(importResult)

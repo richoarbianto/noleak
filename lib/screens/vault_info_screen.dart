@@ -257,7 +257,7 @@ class _CryptoTab extends StatelessWidget {
                   name: 'Authenticated Root Journal',
                   purpose: 'Atomic Container Commits',
                   details:
-                      'Two root slots select the latest durable encrypted index. Root and index authentication is checked at unlock; each file or chunk is authenticated when read.',
+                      'NoLeak verifies the root and index at unlock and checks a local Android Keystore record for unexpected changes. It authenticates each file or chunk when read.',
                   icon: Icons.fact_check,
                 ),
                 SizedBox(height: 12),

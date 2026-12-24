@@ -993,7 +993,7 @@ int streaming_finish(const uint8_t import_id[VAULT_ID_LEN],
   result = vault_append_entry_from_chunk_dir(&new_entry, state->pending_dir);
   vault_free_entry(&new_entry);
 
-  if (result != VAULT_OK) {
+  if (result != VAULT_OK && result != VAULT_ERR_RETIREMENT_PENDING) {
     LOGE("streaming_finish: vault_append_entry failed with %d", result);
     if (state_allocated) {
       streaming_free_state(state);

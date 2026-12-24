@@ -12,10 +12,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sodium.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #define LOG_TAG "VaultContainer"
@@ -47,10 +49,7 @@ static int deserialize_index(const uint8_t *data, size_t len,
 static void free_entries_array(vault_entry_t *entries, uint32_t count);
 static int validate_kdf_params(uint32_t mem_limit, uint32_t iterations,
                                uint32_t parallel);
-static int append_integrity_hash(int fd);
 static void fsync_parent_dir(const char *path);
-static int migrate_journal_to_v1(const char *path, size_t old_header_size,
-                                 int has_integrity_hash);
 static int migrate_active_to_log(const char *path);
 extern int clone_entries(const vault_entry_t *source, uint32_t count,
                          vault_entry_t **dest_out);
@@ -431,30 +430,17 @@ static int log_read_legacy_slot(int fd, const vault_log_super_t *super,
   return VAULT_OK;
 }
 
-static int log_select_slot(int fd, const vault_log_super_t *super,
-                           uint64_t file_size, vault_log_slot_t *slot_out,
-                           uint32_t *slot_index_out) {
-  int found = 0;
-  vault_log_slot_t best;
-  uint32_t best_index = 0;
-  memset(&best, 0, sizeof(best));
-
-  for (uint32_t i = 0; i < super->slot_count; i++) {
-    vault_log_slot_t candidate;
-    if (log_read_slot(fd, super, i, file_size, &candidate) != VAULT_OK)
-      continue;
-    if (!found || candidate.seq > best.seq) {
-      found = 1;
-      best = candidate;
-      best_index = i;
-    }
-  }
-
-  if (!found)
+static int log_inspect_slots(int fd, const vault_log_super_t *super,
+                             uint64_t size, vault_log_slot_t *hint,
+                             int *pending) {
+  vault_log_slot_t slots[2];
+  int a = log_read_slot(fd, super, 0, size, &slots[0]) == VAULT_OK;
+  int b = log_read_slot(fd, super, 1, size, &slots[1]) == VAULT_OK;
+  if (!a && !b)
     return VAULT_ERR_CORRUPTED;
-  *slot_out = best;
-  if (slot_index_out)
-    *slot_index_out = best_index;
+  *hint = slots[a ? 0 : 1];
+  *pending = !a || !b || hint->committed_size != size ||
+             memcmp(&slots[0], &slots[1], sizeof(*hint)) != 0;
   return VAULT_OK;
 }
 
@@ -463,27 +449,19 @@ static int log_select_legacy_slot(int fd, const vault_log_super_t *super,
                                   vault_log_legacy_slot_t *slot_out,
                                   uint32_t *slot_index_out) {
   int found = 0;
-  vault_log_legacy_slot_t best;
-  uint32_t best_index = 0;
-  memset(&best, 0, sizeof(best));
-
   for (uint32_t i = 0; i < super->slot_count; i++) {
     vault_log_legacy_slot_t candidate;
-    if (log_read_legacy_slot(fd, super, i, file_size, &candidate) != VAULT_OK)
+    if (log_read_legacy_slot(fd, super, i, file_size, &candidate) != VAULT_OK ||
+        candidate.committed_size != file_size)
       continue;
-    if (!found || candidate.seq > best.seq) {
-      found = 1;
-      best = candidate;
-      best_index = i;
-    }
+    if (found && memcmp(&candidate, slot_out, sizeof(candidate)) != 0)
+      return VAULT_ERR_STATE_MISMATCH;
+    *slot_out = candidate;
+    if (slot_index_out)
+      *slot_index_out = i;
+    found = 1;
   }
-
-  if (!found)
-    return VAULT_ERR_CORRUPTED;
-  *slot_out = best;
-  if (slot_index_out)
-    *slot_index_out = best_index;
-  return VAULT_OK;
+  return found ? VAULT_OK : VAULT_ERR_CORRUPTED;
 }
 
 static int validate_kdf_params(uint32_t mem_limit, uint32_t iterations,
@@ -537,17 +515,10 @@ int vault_inspect_kdf_params(const char *path, uint32_t *mem_out,
       parallelism = slot.kdf_parallel;
     } else {
       vault_log_slot_t slot;
-      uint32_t slot_index = 0;
-      result = log_select_slot(fd, &super, (uint64_t)st.st_size, &slot,
-                               &slot_index);
+      result = log_inspect_slots(fd, &super, (uint64_t)st.st_size, &slot,
+                                 retirement_pending_out);
       if (result != VAULT_OK)
         goto cleanup;
-      vault_log_slot_t mirror;
-      uint32_t mirror_index = (slot_index + 1) % VAULT_LOG_SLOT_COUNT;
-      *retirement_pending_out =
-          log_read_slot(fd, &super, mirror_index, (uint64_t)st.st_size,
-                        &mirror) != VAULT_OK ||
-          memcmp(&mirror, &slot, sizeof(slot)) != 0;
       if (g_vault.is_open && g_vault.path &&
           strcmp(g_vault.path, path) == 0 &&
           g_vault.root_retirement_pending) {
@@ -644,59 +615,11 @@ static void remove_stale_temp_file(const char *path) {
   free(temp_path);
 }
 
-static int append_integrity_hash(int fd) {
-  fsync(fd);
-  off_t current_pos = lseek(fd, 0, SEEK_CUR);
-  if (current_pos < 0) {
-    return VAULT_ERR_IO;
-  }
-  if (lseek(fd, 0, SEEK_SET) != 0) {
-    return VAULT_ERR_IO;
-  }
+#define LOG_BUCKET 4096u
+#define INDEX_OVERHEAD (VAULT_NONCE_LEN + sizeof(uint64_t) + VAULT_TAG_LEN)
 
-  crypto_hash_sha256_state hash_state;
-  crypto_hash_sha256_init(&hash_state);
-
-  uint8_t hash_buffer[64 * 1024];
-  uint64_t remaining = (uint64_t)current_pos;
-  while (remaining > 0) {
-    size_t to_read = remaining > sizeof(hash_buffer) ? sizeof(hash_buffer)
-                                                     : (size_t)remaining;
-    ssize_t read_len = read(fd, hash_buffer, to_read);
-    if (read_len <= 0) {
-      return VAULT_ERR_IO;
-    }
-    crypto_hash_sha256_update(&hash_state, hash_buffer, read_len);
-    remaining -= read_len;
-  }
-
-  uint8_t file_hash[VAULT_HASH_LEN];
-  crypto_hash_sha256_final(&hash_state, file_hash);
-  if (lseek(fd, 0, SEEK_END) < 0 ||
-      write(fd, file_hash, VAULT_HASH_LEN) != VAULT_HASH_LEN) {
-    return VAULT_ERR_IO;
-  }
-  return VAULT_OK;
-}
-
-// Ensure buffer has enough capacity
-static int ensure_capacity(uint8_t **buffer, size_t *capacity, size_t needed) {
-  if (*capacity >= needed)
-    return VAULT_OK;
-
-  size_t new_cap = *capacity == 0 ? needed : *capacity;
-  while (new_cap < needed) {
-    new_cap *= 2;
-  }
-
-  uint8_t *new_buf = realloc(*buffer, new_cap);
-  if (!new_buf) {
-    return VAULT_ERR_MEMORY;
-  }
-
-  *buffer = new_buf;
-  *capacity = new_cap;
-  return VAULT_OK;
+static size_t log_padding(uint64_t bytes) {
+  return (LOG_BUCKET - bytes % LOG_BUCKET) % LOG_BUCKET;
 }
 
 // Compute plaintext index size (without encryption overhead)
@@ -750,7 +673,6 @@ static int serialize_index(const vault_entry_t *entries, uint32_t count,
   if (!out || !len_out)
     return VAULT_ERR_INVALID_PARAM;
 
-  size_t capacity = 0;
   uint8_t *buffer = NULL;
   size_t offset = 0;
 
@@ -759,12 +681,15 @@ static int serialize_index(const vault_entry_t *entries, uint32_t count,
   if (res != VAULT_OK)
     return res;
 
-  res = ensure_capacity(&buffer, &capacity, expected_size);
-  if (res != VAULT_OK)
-    return res;
+  size_t padding = log_padding(expected_size + INDEX_OVERHEAD);
+  if (padding > VAULT_MAX_INDEX_BYTES - expected_size)
+    padding = 0;
+  buffer = malloc(expected_size + padding);
+  if (!buffer)
+    return VAULT_ERR_MEMORY;
 
-  // entry_count
-  memcpy(buffer + offset, &count, sizeof(uint32_t));
+  uint32_t count_field = padding ? count | VAULT_INDEX_PAD_FLAG : count;
+  memcpy(buffer + offset, &count_field, sizeof(count_field));
   offset += sizeof(uint32_t);
 
   for (uint32_t i = 0; i < count; i++) {
@@ -829,8 +754,10 @@ static int serialize_index(const vault_entry_t *entries, uint32_t count,
     }
   }
 
+  if (padding)
+    vault_random_bytes(buffer + offset, padding);
   *out = buffer;
-  *len_out = offset;
+  *len_out = offset + padding;
   return VAULT_OK;
 }
 
@@ -1048,6 +975,24 @@ static int log_unwrap_index_key(
   return VAULT_OK;
 }
 
+static int pad_payload(int fd, uint64_t start, uint64_t *end) {
+  size_t padding = log_padding(*end - start);
+  if (padding == 0)
+    return VAULT_OK;
+  uint8_t random[LOG_BUCKET];
+  vault_random_bytes(random, padding);
+  *end += padding;
+  return write_all(fd, random, padding);
+}
+
+// Keep increasing sequence numbers within each log without publishing the
+// exact commit count since creation. Freshness is checked by root digest.
+static uint64_t initial_sequence(void) {
+  uint64_t sequence;
+  vault_random_bytes((uint8_t *)&sequence, sizeof(sequence));
+  return (sequence >> 1) + 1;
+}
+
 static int build_log_index_record(const vault_entry_t *entries,
                                   uint32_t count,
                                   const uint8_t index_key[VAULT_KEY_LEN],
@@ -1232,6 +1177,45 @@ static int log_validate_entry_ranges(const vault_log_slot_t *slot,
   return VAULT_OK;
 }
 
+static int checkpoint_root(const char *path, const vault_log_slot_t *root,
+                           int operation) {
+  uint8_t digest[VAULT_HASH_LEN];
+  crypto_hash_sha256(digest, (const uint8_t *)root, sizeof(*root));
+  return vault_checkpoint(path, digest, operation);
+}
+
+static int matches_session(int fd) {
+  struct stat st;
+  vault_log_super_t super;
+  vault_log_slot_t root;
+  int pending;
+  if (fstat(fd, &st) != 0 || (uint64_t)st.st_size != g_vault.committed_size ||
+      log_read_super(fd, &super) != VAULT_OK ||
+      log_inspect_slots(fd, &super, (uint64_t)st.st_size, &root, &pending) !=
+          VAULT_OK ||
+      pending)
+    return 0;
+  uint8_t digest[VAULT_HASH_LEN];
+  crypto_hash_sha256(digest, (const uint8_t *)&root, sizeof(root));
+  return sodium_memcmp(digest, g_vault.root_digest, sizeof(digest)) == 0;
+}
+
+int vault_ready(void) {
+  if (!g_vault.is_open || !g_vault.path || g_vault.root_retirement_pending)
+    return 0;
+  int fd = open(g_vault.path, O_RDONLY);
+  if (fd < 0)
+    return 0;
+  int valid = matches_session(fd);
+  close(fd);
+  return valid;
+}
+
+static int seal_root(const char *path, const vault_log_slot_t *root) {
+  crypto_hash_sha256(g_vault.root_digest, (const uint8_t *)root, sizeof(*root));
+  return vault_checkpoint(path, g_vault.root_digest, SEAL_ROOT);
+}
+
 static void log_refresh_metrics(void) {
   uint64_t used = log_header_size() + g_vault.index_length;
   for (uint32_t i = 0; i < g_vault.entry_count; i++) {
@@ -1246,31 +1230,6 @@ static void log_refresh_metrics(void) {
   g_vault.total_size = g_vault.committed_size;
   g_vault.free_space =
       g_vault.committed_size > used ? g_vault.committed_size - used : 0;
-}
-
-static void legacy_refresh_metrics(const char *path) {
-  struct stat st;
-  if (!path || stat(path, &st) != 0)
-    return;
-  g_vault.total_size = st.st_size > 0 ? (uint64_t)st.st_size : 0;
-  uint64_t max_offset = 0;
-  for (uint32_t i = 0; i < g_vault.entry_count; i++) {
-    const vault_entry_t *entry = &g_vault.entries[i];
-    if (entry->chunk_count > 0) {
-      for (uint32_t c = 0; c < entry->chunk_count; c++) {
-        uint64_t end = entry->chunks[c].offset + entry->chunks[c].length;
-        if (end > max_offset)
-          max_offset = end;
-      }
-    } else {
-      uint64_t end = entry->data_offset + entry->data_length;
-      if (end > max_offset)
-        max_offset = end;
-    }
-  }
-  g_vault.free_space = g_vault.total_size > max_offset
-                           ? g_vault.total_size - max_offset
-                           : 0;
 }
 
 static void free_entries_array(vault_entry_t *entries, uint32_t count) {
@@ -1374,7 +1333,7 @@ int vault_create(const char *path, const uint8_t *passphrase, size_t pass_len) {
   if (result != VAULT_OK)
     goto cleanup;
 
-  const uint64_t sequence = 1;
+  const uint64_t sequence = initial_sequence();
   vault_random_bytes(index_key, sizeof(index_key));
   result = log_wrap_index_key(master_key, vault_id, sequence, index_key,
                               wrapped_index_key);
@@ -1415,7 +1374,7 @@ int vault_create(const char *path, const uint8_t *passphrase, size_t pass_len) {
     goto cleanup;
   }
   fsync_parent_dir(path);
-  result = VAULT_OK;
+  result = checkpoint_root(path, &root, SEAL_ROOT);
 
 cleanup:
   vault_zeroize(kek, sizeof(kek));
@@ -1435,6 +1394,58 @@ cleanup:
   return result;
 }
 
+// A root at EOF is only a proposal. Before doing one bounded KDF, require
+// agreement, an exact local checkpoint, or a unique complete candidate.
+// Never retry an older password when authentication of the proposal fails.
+static int propose_root(int fd, const vault_log_super_t *super, uint64_t size,
+                        const char *path, vault_log_slot_t roots[2],
+                        int valid[2], uint32_t *choice, int *repair, int *pin) {
+  int status[2] = {-1, -1};
+  for (int i = 0; i < 2; ++i) {
+    int read_result = log_read_slot(fd, super, i, size, &roots[i]);
+    if (read_result == VAULT_ERR_IO)
+      return read_result;
+    valid[i] = read_result == VAULT_OK;
+    if (valid[i]) {
+      if (i == 1 && valid[0] && !memcmp(roots, roots + 1, sizeof(*roots)))
+        status[i] = status[0];
+      else
+        status[i] = checkpoint_root(path, &roots[i], CHECK_ROOT);
+    }
+  }
+  if (!valid[0] && !valid[1])
+    return VAULT_ERR_CORRUPTED;
+
+  int identical =
+      valid[0] && valid[1] && memcmp(roots, roots + 1, sizeof(*roots)) == 0;
+  int best = -1;
+  for (int i = 0; i < 2; ++i) {
+    if (!valid[i] || status[i] < 0)
+      continue;
+    // Uncommitted trailing bytes are never discarded on a first unlock.
+    if (roots[i].committed_size != size && status[i] == 0)
+      continue;
+    if (best >= 0 && !identical && status[i] == status[best])
+      return VAULT_ERR_STATE_MISMATCH;
+    if (best < 0 || status[i] > status[best])
+      best = i;
+  }
+  if (best < 0)
+    return VAULT_ERR_STATE_MISMATCH;
+  if (roots[best].committed_size != size && valid[1 - best] &&
+      roots[1 - best].committed_size > roots[best].committed_size)
+    return VAULT_ERR_STATE_MISMATCH;
+  *choice = (uint32_t)best;
+  *repair = !identical || roots[best].committed_size != size;
+  *pin = status[best];
+  return VAULT_OK;
+}
+
+static int legacy_allowed(const char *path) {
+  const uint8_t unset[VAULT_HASH_LEN] = {0};
+  return vault_checkpoint(path, unset, CHECK_ROOT) == 0;
+}
+
 static int open_log_container(int fd, uint64_t file_size, const char *path,
                               const uint8_t *passphrase, size_t pass_len) {
   vault_log_super_t super;
@@ -1449,6 +1460,10 @@ static int open_log_container(int fd, uint64_t file_size, const char *path,
   if (result != VAULT_OK)
     goto cleanup;
   if (super.slot_size == sizeof(vault_log_legacy_slot_t)) {
+    if (!legacy_allowed(path)) {
+      result = VAULT_ERR_STATE_MISMATCH;
+      goto cleanup;
+    }
     vault_log_legacy_slot_t legacy_slot;
     result = log_select_legacy_slot(fd, &super, file_size, &legacy_slot,
                                     &slot_index);
@@ -1510,6 +1525,8 @@ static int open_log_container(int fd, uint64_t file_size, const char *path,
 
     // The legacy VAULTL2 index was encrypted directly with the master key.
     result = read_log_index(fd, &slot, g_vault.master_key);
+    if (result == VAULT_ERR_AUTH_FAIL)
+      result = VAULT_ERR_CORRUPTED;
     if (result != VAULT_OK)
       goto cleanup;
     result = log_validate_entry_ranges(&slot, log_legacy_header_size());
@@ -1525,9 +1542,13 @@ static int open_log_container(int fd, uint64_t file_size, const char *path,
     LOGI("Legacy VAULTL2 migrated to protected index-key roots");
     goto cleanup;
   }
-  result = log_select_slot(fd, &super, file_size, &slot, &slot_index);
+  vault_log_slot_t candidates[2] = {0};
+  int valid[2], repair, pin;
+  result = propose_root(fd, &super, file_size, path, candidates, valid,
+                        &slot_index, &repair, &pin);
   if (result != VAULT_OK)
     goto cleanup;
+  slot = candidates[slot_index];
 
   result = vault_kdf_derive_with_params(
       passphrase, pass_len, slot.kdf_salt, slot.kdf_mem, slot.kdf_iter, kek);
@@ -1546,6 +1567,28 @@ static int open_log_container(int fd, uint64_t file_size, const char *path,
   if (!log_root_tag_valid(&slot, g_vault.master_key)) {
     result = VAULT_ERR_CORRUPTED;
     goto cleanup;
+  }
+  // Only authenticated generations participate in ordering. Never downgrade
+  // when a conflicting valid commit exists or multiple histories are possible.
+  const vault_log_slot_t *peer = &candidates[1 - slot_index];
+  if (repair && valid[1 - slot_index] && memcmp(peer, &slot, sizeof(slot))) {
+    int authenticated = log_root_tag_valid(peer, g_vault.master_key);
+    if ((authenticated && (peer->seq >= slot.seq ||
+                           peer->committed_size >= slot.committed_size ||
+                           memcmp(peer->vault_id, slot.vault_id, VAULT_ID_LEN))) ||
+        (!authenticated && !pin)) {
+      result = VAULT_ERR_STATE_MISMATCH;
+      goto cleanup;
+    }
+  }
+  if (repair && !pin && !valid[1 - slot_index]) {
+    // A single untracked mirror at EOF might be a truncated older backup.
+    // Permit only the original layout with an unused all-zero mirror.
+    const vault_log_slot_t unused = {0};
+    if (memcmp(peer, &unused, sizeof(unused))) {
+      result = VAULT_ERR_STATE_MISMATCH;
+      goto cleanup;
+    }
   }
   result = log_unwrap_index_key(g_vault.master_key, slot.vault_id, slot.seq,
                                 slot.wrapped_index_key, index_key);
@@ -1574,41 +1617,27 @@ static int open_log_container(int fd, uint64_t file_size, const char *path,
   }
 
   result = read_log_index(fd, &slot, index_key);
+  if (result == VAULT_ERR_AUTH_FAIL)
+    result = VAULT_ERR_CORRUPTED;
   if (result != VAULT_OK)
     goto cleanup;
   result = log_validate_entry_ranges(&slot, log_header_size());
   if (result != VAULT_OK)
     goto cleanup;
 
-  uint32_t mirror_slot_index =
-      (slot_index + 1) % VAULT_LOG_SLOT_COUNT;
-  vault_log_slot_t mirror_slot;
-  int needs_root_heal =
-      log_read_slot(fd, &super, mirror_slot_index, file_size, &mirror_slot) !=
-          VAULT_OK ||
-      memcmp(&mirror_slot, &slot, sizeof(slot)) != 0;
-
-  if (file_size > slot.committed_size || needs_root_heal) {
-    int write_fd = open(path, O_RDWR);
-    if (write_fd < 0) {
-      result = VAULT_ERR_IO;
-      goto cleanup;
-    }
-    if (file_size > slot.committed_size &&
-        ftruncate(write_fd, (off_t)slot.committed_size) != 0)
-      result = VAULT_ERR_IO;
-    if (result == VAULT_OK && needs_root_heal)
-      result = log_write_slot(write_fd, mirror_slot_index, &slot);
-    if (result == VAULT_OK && fsync(write_fd) != 0)
-      result = VAULT_ERR_IO;
-    close(write_fd);
-    if (result != VAULT_OK)
-      goto cleanup;
-  }
-
-  g_vault.root_retirement_pending = 0;
   g_vault.is_open = 1;
   log_refresh_metrics();
+  if (repair) {
+    // Recovery never opens the source for writing. Publish a verified copy
+    // only after all active records have been authenticated.
+    result = seal_root(path, &slot);
+    if (result == VAULT_OK)
+      result = migrate_active_to_log(path);
+  } else if (pin == 1) {
+    crypto_hash_sha256(g_vault.root_digest, (const uint8_t *)&slot, sizeof(slot));
+  } else {
+    result = seal_root(path, &slot);
+  }
 
 cleanup:
   vault_zeroize(kek, sizeof(kek));
@@ -1626,8 +1655,6 @@ int vault_open(const char *path, const uint8_t *passphrase, size_t pass_len) {
   if (g_vault.is_open) {
     vault_close();
   }
-
-  remove_stale_temp_file(path);
 
   int result = VAULT_OK;
   int fd = -1;
@@ -1659,12 +1686,15 @@ int vault_open(const char *path, const uint8_t *passphrase, size_t pass_len) {
     return result;
   }
 
+  if (!legacy_allowed(path)) {
+    result = VAULT_ERR_STATE_MISMATCH;
+    goto cleanup;
+  }
   if (st.st_size <= VAULT_HASH_LEN) {
     result = VAULT_ERR_CORRUPTED;
     goto cleanup;
   }
 
-  int has_integrity_hash = 1;
   uint8_t stored_hash[VAULT_HASH_LEN];
   uint8_t calculated_hash[VAULT_HASH_LEN];
   if (lseek(fd, st.st_size - VAULT_HASH_LEN, SEEK_SET) < 0 ||
@@ -1681,7 +1711,7 @@ int vault_open(const char *path, const uint8_t *passphrase, size_t pass_len) {
     if (pread(fd, legacy_magic, sizeof(legacy_magic), 0) ==
             sizeof(legacy_magic) &&
         memcmp(legacy_magic, VAULT_JOURNAL_MAGIC, VAULT_MAGIC_LEN) == 0) {
-      has_integrity_hash = 0;
+      // The original journal layout did not require a trailing hash.
     } else {
       LOGE("Container integrity hash mismatch");
       result = VAULT_ERR_CORRUPTED;
@@ -1701,7 +1731,6 @@ int vault_open(const char *path, const uint8_t *passphrase, size_t pass_len) {
   uint32_t header_kdf_parallel = 0;
   uint32_t header_wrapped_mk_len = WRAPPED_MK_SIZE;
   size_t header_size = 0;
-  int is_journal = 0;
 
   uint8_t magic[VAULT_MAGIC_LEN];
   if (pread(fd, magic, sizeof(magic), 0) != sizeof(magic)) {
@@ -1722,7 +1751,6 @@ int vault_open(const char *path, const uint8_t *passphrase, size_t pass_len) {
       goto cleanup;
     }
 
-    is_journal = 1;
     header_size = journal_total_size(&super);
     memcpy(header_vault_id, slot.vault_id, VAULT_ID_LEN);
     memcpy(header_salt, slot.kdf_salt, VAULT_SALT_LEN);
@@ -1827,6 +1855,10 @@ int vault_open(const char *path, const uint8_t *passphrase, size_t pass_len) {
   g_vault.kdf_parallel = header_kdf_parallel;
   g_vault.container_format = VAULT_CONTAINER_V1;
   g_vault.path = strdup(path);
+  if (!g_vault.path) {
+    result = VAULT_ERR_MEMORY;
+    goto cleanup;
+  }
   g_vault.wrapped_mk_len = header_wrapped_mk_len;
   memcpy(g_vault.wrapped_mk, wrapped_mk, header_wrapped_mk_len);
 
@@ -1842,25 +1874,10 @@ int vault_open(const char *path, const uint8_t *passphrase, size_t pass_len) {
 
   g_vault.is_open = 1;
 
-  if (is_journal) {
-    close(fd);
-    fd = -1;
-    result = migrate_journal_to_v1(path, header_size, has_integrity_hash);
-    if (result != VAULT_OK) {
-      goto cleanup;
-    }
-  }
-
-  if (fd >= 0) {
-    close(fd);
-    fd = -1;
-  }
+  // All legacy formats converge on the same verified encrypted copy.
   result = migrate_active_to_log(path);
-  if (result != VAULT_OK) {
-    LOGE("Vault migration deferred; continuing with legacy container");
-    legacy_refresh_metrics(path);
-    result = VAULT_OK;
-  }
+  if (result != VAULT_OK)
+    goto cleanup;
   LOGI("Vault opened successfully");
 
 cleanup:
@@ -1875,227 +1892,6 @@ cleanup:
     vault_close();
   }
 
-  return result;
-}
-
-static int migrate_journal_to_v1(const char *path, size_t old_header_size,
-                                 int has_integrity_hash) {
-  if (!path || !g_vault.is_open || old_header_size == 0)
-    return VAULT_ERR_INVALID_PARAM;
-
-  int result = VAULT_OK;
-  int fd_in = -1;
-  int fd_out = -1;
-  char *temp_path = NULL;
-  vault_entry_t *entries_copy = NULL;
-  uint8_t *index_pt = NULL;
-  uint8_t *index_ct = NULL;
-  uint8_t index_nonce[VAULT_NONCE_LEN];
-  size_t pt_len = 0;
-  size_t ct_len = 0;
-
-  fd_in = open(path, O_RDONLY);
-  if (fd_in < 0)
-    return VAULT_ERR_IO;
-
-  struct stat st;
-  if (fstat(fd_in, &st) != 0) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  uint64_t file_size = st.st_size > 0 ? (uint64_t)st.st_size : 0;
-  uint64_t content_size =
-      (has_integrity_hash && file_size > VAULT_HASH_LEN)
-          ? file_size - VAULT_HASH_LEN
-          : file_size;
-  if (content_size <= old_header_size + VAULT_NONCE_LEN + sizeof(uint64_t)) {
-    result = VAULT_ERR_CORRUPTED;
-    goto cleanup;
-  }
-
-  uint64_t old_idx_ct_len = 0;
-  if (lseek(fd_in, (off_t)(old_header_size + VAULT_NONCE_LEN), SEEK_SET) < 0 ||
-      read(fd_in, &old_idx_ct_len, sizeof(old_idx_ct_len)) !=
-          sizeof(old_idx_ct_len)) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-  if (old_idx_ct_len < VAULT_TAG_LEN ||
-      old_idx_ct_len > VAULT_MAX_INDEX_BYTES) {
-    result = VAULT_ERR_CORRUPTED;
-    goto cleanup;
-  }
-
-  size_t old_index_section_size =
-      VAULT_NONCE_LEN + sizeof(uint64_t) + (size_t)old_idx_ct_len;
-  if (old_header_size + old_index_section_size > content_size) {
-    result = VAULT_ERR_CORRUPTED;
-    goto cleanup;
-  }
-
-  uint64_t old_data_start = old_header_size + old_index_section_size;
-  uint64_t old_data_size = content_size - old_data_start;
-
-  result = clone_entries(g_vault.entries, g_vault.entry_count, &entries_copy);
-  if (result != VAULT_OK)
-    goto cleanup;
-
-  result =
-      serialize_index(entries_copy, g_vault.entry_count, &index_pt, &pt_len);
-  if (result != VAULT_OK)
-    goto cleanup;
-
-  ct_len = pt_len + VAULT_TAG_LEN;
-  size_t new_index_section_size = VAULT_NONCE_LEN + sizeof(uint64_t) + ct_len;
-
-  vault_header_t header;
-  memset(&header, 0, sizeof(header));
-  memcpy(header.magic, VAULT_MAGIC, VAULT_MAGIC_LEN);
-  header.version = VAULT_VERSION;
-  memcpy(header.vault_id, g_vault.vault_id, VAULT_ID_LEN);
-  memcpy(header.kdf_salt, g_vault.salt, VAULT_SALT_LEN);
-  header.kdf_mem = g_vault.kdf_mem;
-  header.kdf_iter = g_vault.kdf_iter;
-  header.kdf_parallel = g_vault.kdf_parallel;
-  header.wrapped_mk_len = (uint32_t)g_vault.wrapped_mk_len;
-
-  size_t new_header_size = header_total_size(&header);
-  int64_t offset_delta =
-      (int64_t)(new_header_size + new_index_section_size) -
-      (int64_t)(old_header_size + old_index_section_size);
-
-  for (uint32_t i = 0; i < g_vault.entry_count; i++) {
-    vault_entry_t *entry = &entries_copy[i];
-    if (entry->chunk_count > 0) {
-      for (uint32_t c = 0; c < entry->chunk_count; c++) {
-        int64_t adjusted = (int64_t)entry->chunks[c].offset + offset_delta;
-        if (adjusted < 0) {
-          result = VAULT_ERR_CORRUPTED;
-          goto cleanup;
-        }
-        entry->chunks[c].offset = (uint64_t)adjusted;
-      }
-    } else {
-      int64_t adjusted = (int64_t)entry->data_offset + offset_delta;
-      if (adjusted < 0) {
-        result = VAULT_ERR_CORRUPTED;
-        goto cleanup;
-      }
-      entry->data_offset = (uint64_t)adjusted;
-    }
-  }
-
-  vault_zeroize(index_pt, pt_len);
-  free(index_pt);
-  index_pt = NULL;
-  result =
-      serialize_index(entries_copy, g_vault.entry_count, &index_pt, &pt_len);
-  if (result != VAULT_OK)
-    goto cleanup;
-
-  ct_len = pt_len + VAULT_TAG_LEN;
-  index_ct = malloc(ct_len);
-  if (!index_ct) {
-    result = VAULT_ERR_MEMORY;
-    goto cleanup;
-  }
-
-  result = vault_aead_encrypt(g_vault.master_key, NULL, NULL, 0, index_pt,
-                              pt_len, index_ct, index_nonce);
-  if (result != VAULT_OK)
-    goto cleanup;
-
-  size_t path_len = strlen(path);
-  temp_path = malloc(path_len + 5);
-  if (!temp_path) {
-    result = VAULT_ERR_MEMORY;
-    goto cleanup;
-  }
-  snprintf(temp_path, path_len + 5, "%s.tmp", path);
-
-  fd_out = open(temp_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-  if (fd_out < 0) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  if (write(fd_out, &header, sizeof(header)) != sizeof(header) ||
-      write(fd_out, g_vault.wrapped_mk, g_vault.wrapped_mk_len) !=
-          (ssize_t)g_vault.wrapped_mk_len) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  uint32_t crc = calculate_crc32((uint8_t *)&header, sizeof(header));
-  uint64_t ct_len_u64 = ct_len;
-  if (write(fd_out, &crc, sizeof(crc)) != sizeof(crc) ||
-      write(fd_out, index_nonce, VAULT_NONCE_LEN) != VAULT_NONCE_LEN ||
-      write(fd_out, &ct_len_u64, sizeof(ct_len_u64)) != sizeof(ct_len_u64) ||
-      write(fd_out, index_ct, ct_len) != (ssize_t)ct_len) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  if (old_data_size > 0) {
-    if (lseek(fd_in, (off_t)old_data_start, SEEK_SET) < 0) {
-      result = VAULT_ERR_IO;
-      goto cleanup;
-    }
-    uint8_t buffer[256 * 1024];
-    uint64_t remaining = old_data_size;
-    while (remaining > 0) {
-      size_t to_read =
-          remaining > sizeof(buffer) ? sizeof(buffer) : (size_t)remaining;
-      ssize_t read_len = read(fd_in, buffer, to_read);
-      if (read_len <= 0 || write(fd_out, buffer, read_len) != read_len) {
-        result = VAULT_ERR_IO;
-        goto cleanup;
-      }
-      remaining -= (uint64_t)read_len;
-    }
-  }
-
-  result = append_integrity_hash(fd_out);
-  if (result != VAULT_OK)
-    goto cleanup;
-
-  fsync(fd_out);
-  close(fd_out);
-  fd_out = -1;
-  close(fd_in);
-  fd_in = -1;
-
-  if (rename(temp_path, path) != 0) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-  fsync_parent_dir(path);
-
-  if (g_vault.entries) {
-    free_entries_array(g_vault.entries, g_vault.entry_count);
-  }
-  g_vault.entries = entries_copy;
-  entries_copy = NULL;
-
-cleanup:
-  if (fd_in >= 0)
-    close(fd_in);
-  if (fd_out >= 0)
-    close(fd_out);
-  if (result != VAULT_OK && temp_path)
-    unlink(temp_path);
-  free(temp_path);
-  if (entries_copy)
-    free_entries_array(entries_copy, g_vault.entry_count);
-  if (index_pt) {
-    vault_zeroize(index_pt, pt_len);
-    free(index_pt);
-  }
-  if (index_ct) {
-    vault_zeroize(index_ct, ct_len);
-    free(index_ct);
-  }
   return result;
 }
 
@@ -2116,7 +1912,164 @@ static int copy_ciphertext_range(int fd_in, uint64_t source_offset,
   return VAULT_OK;
 }
 
-static int migrate_active_to_log(const char *path) {
+// Compare what reached the filesystem with the authenticated bytes we wrote.
+// Keep the readback buffer independent of payload size.
+static int verify_bytes(int fd, uint64_t offset, const uint8_t *expected,
+                        size_t len) {
+  uint8_t buf[16384];
+  while (len) {
+    size_t n = len < sizeof(buf) ? len : sizeof(buf);
+    if (read_all_at(fd, buf, n, offset) != VAULT_OK || memcmp(expected, buf, n))
+      return VAULT_ERR_IO;
+    len -= n;
+    expected += n;
+    offset += n;
+  }
+  return VAULT_OK;
+}
+
+static int unwrap_file_key(const vault_entry_t *entry, const vault_aad_t *aad,
+                           uint8_t dek[VAULT_KEY_LEN]) {
+  size_t actual = 0;
+  if (entry->wrapped_dek_len != WRAPPED_MK_SIZE || !entry->wrapped_dek ||
+      vault_aead_decrypt(g_vault.master_key, entry->wrapped_dek,
+                         (const uint8_t *)aad, sizeof(*aad),
+                         entry->wrapped_dek + VAULT_NONCE_LEN,
+                         VAULT_KEY_LEN + VAULT_TAG_LEN, dek, VAULT_KEY_LEN,
+                         &actual) != VAULT_OK ||
+      actual != VAULT_KEY_LEN)
+    return VAULT_ERR_CORRUPTED;
+  return VAULT_OK;
+}
+
+static int rewrap_file_keys(vault_entry_t *copy, const uint8_t *new_master) {
+  vault_aad_t aad = {0};
+  memcpy(aad.vault_id, g_vault.vault_id, VAULT_ID_LEN);
+  aad.format_version = VAULT_VERSION;
+  for (uint32_t i = 0; i < g_vault.entry_count; ++i) {
+    uint8_t dek[VAULT_KEY_LEN] = {0};
+    memcpy(aad.file_id, copy[i].file_id, VAULT_ID_LEN);
+    int result = unwrap_file_key(&copy[i], &aad, dek);
+    if (result == VAULT_OK)
+      result = vault_aead_encrypt(new_master, NULL, (const uint8_t *)&aad,
+                                  sizeof(aad), dek, sizeof(dek),
+                                  copy[i].wrapped_dek + VAULT_NONCE_LEN,
+                                  copy[i].wrapped_dek);
+    vault_zeroize(dek, sizeof(dek));
+    if (result != VAULT_OK)
+      return result;
+  }
+  return VAULT_OK;
+}
+
+// A lifecycle lock can arrive while a large encrypted backup is being
+// verified. Stop at the next chunk so close need not wait for the whole file.
+static atomic_int interrupt_copies = 0;
+
+void vault_interrupt_copies(int interrupt) {
+  atomic_store(&interrupt_copies, interrupt);
+}
+
+static int copy_verified_entry(int src, int dst, vault_entry_t *entry,
+                               uint64_t *end) {
+  vault_aad_t aad = {0};
+  memcpy(aad.vault_id, g_vault.vault_id, VAULT_ID_LEN);
+  memcpy(aad.file_id, entry->file_id, VAULT_ID_LEN);
+  aad.format_version = VAULT_VERSION;
+  uint8_t dek[VAULT_KEY_LEN] = {0};
+  uint8_t *blob = NULL, *plain = NULL;
+  uint64_t start = *end, remaining = entry->size;
+  size_t actual = 0, capacity = 0;
+  int result = VAULT_ERR_CORRUPTED;
+  if (unwrap_file_key(entry, &aad, dek) != VAULT_OK)
+    goto cleanup;
+  uint32_t count = entry->chunk_count ? entry->chunk_count : 1;
+  for (uint32_t c = 0; c < count; c++) {
+    if (atomic_load(&interrupt_copies)) {
+      result = VAULT_ERR_NOT_OPEN;
+      goto cleanup;
+    }
+    int chunk = entry->chunk_count != 0;
+    uint64_t *offset = chunk ? &entry->chunks[c].offset : &entry->data_offset;
+    uint64_t bytes = chunk ? entry->chunks[c].length : entry->data_length;
+    size_t prefix = chunk ? 0 : VAULT_NONCE_LEN;
+    result = VAULT_ERR_CORRUPTED;
+    if (bytes < prefix + VAULT_TAG_LEN || bytes > INT64_MAX ||
+        bytes > SIZE_MAX || bytes - prefix - VAULT_TAG_LEN > remaining ||
+        *offset > INT64_MAX - bytes || *end > INT64_MAX - bytes)
+      goto cleanup;
+    capacity = (size_t)bytes - prefix - VAULT_TAG_LEN;
+    blob = malloc((size_t)bytes);
+    plain = malloc(capacity ? capacity : 1);
+    if (!blob || !plain) {
+      result = VAULT_ERR_MEMORY;
+      goto cleanup;
+    }
+    if (read_all_at(src, blob, (size_t)bytes, *offset) != VAULT_OK) {
+      result = VAULT_ERR_IO;
+      goto cleanup;
+    }
+    uint8_t *nonce = chunk ? entry->chunks[c].nonce : blob;
+    aad.chunk_index = c;
+    if (vault_aead_decrypt(dek, nonce, (const uint8_t *)&aad, sizeof(aad),
+                           blob + prefix, bytes - prefix, plain, capacity,
+                           &actual) != VAULT_OK ||
+        actual != capacity)
+      goto cleanup;
+    vault_zeroize(plain, capacity);
+    free(plain);
+    plain = NULL;
+    if (write_all(dst, blob, bytes) != VAULT_OK ||
+        verify_bytes(dst, *end, blob, bytes) != VAULT_OK) {
+      result = VAULT_ERR_IO;
+      goto cleanup;
+    }
+    free(blob);
+    blob = NULL;
+    *offset = *end;
+    *end += bytes;
+    remaining -= actual;
+  }
+  result = remaining ? VAULT_ERR_CORRUPTED : pad_payload(dst, start, end);
+cleanup:
+  vault_zeroize(plain, capacity);
+  free(plain);
+  free(blob);
+  vault_zeroize(dek, sizeof(dek));
+  return result;
+}
+
+static int check_copy_space(int fd) {
+  struct statvfs storage;
+  size_t index_size;
+  if (fstatvfs(fd, &storage) != 0 || !storage.f_frsize)
+    return VAULT_ERR_IO;
+  int result = calculate_index_plaintext_size(g_vault.entries,
+                                              g_vault.entry_count, &index_size);
+  if (result != VAULT_OK)
+    return result;
+  uint64_t required =
+      log_header_size() + index_size + INDEX_OVERHEAD + LOG_BUCKET;
+  for (uint32_t i = 0; i < g_vault.entry_count; ++i) {
+    const vault_entry_t *entry = &g_vault.entries[i];
+    uint64_t overhead = entry->chunk_count
+                            ? (uint64_t)entry->chunk_count * VAULT_TAG_LEN
+                            : VAULT_NONCE_LEN + VAULT_TAG_LEN;
+    if (entry->size > INT64_MAX - overhead)
+      return VAULT_ERR_CORRUPTED;
+    uint64_t size = entry->size + overhead;
+    if (required > UINT64_MAX - size - LOG_BUCKET)
+      return VAULT_ERR_CORRUPTED;
+    required += size + log_padding(size);
+  }
+  return required / storage.f_frsize < storage.f_bavail ? VAULT_OK
+                                                        : VAULT_ERR_NO_SPACE;
+}
+
+// All rewrites operate on a sibling encrypted file. Export uses a unique
+// destination and never modifies the open session or its local checkpoint.
+static int rewrite_log(const char *path, int snapshot) {
+  const uint8_t *master = g_vault.master_key;
   if (!path || !g_vault.is_open)
     return VAULT_ERR_INVALID_PARAM;
 
@@ -2124,7 +2077,6 @@ static int migrate_active_to_log(const char *path) {
   int fd_in = -1;
   int fd_out = -1;
   char *temp_path = NULL;
-  uint8_t *copy_buffer = NULL;
   uint8_t *index_record = NULL;
   size_t index_record_len = 0;
   uint8_t index_key[VAULT_KEY_LEN] = {0};
@@ -2135,12 +2087,15 @@ static int migrate_active_to_log(const char *path) {
   if (result != VAULT_OK)
     return result;
 
-  fd_in = open(path, O_RDONLY);
+  fd_in = open(g_vault.path, O_RDONLY);
   if (fd_in < 0) {
     result = VAULT_ERR_IO;
     goto cleanup;
   }
 
+  result = check_copy_space(fd_in);
+  if (result != VAULT_OK)
+    goto cleanup;
   size_t path_len = strlen(path);
   temp_path = malloc(path_len + 5);
   if (!temp_path) {
@@ -2164,47 +2119,22 @@ static int migrate_active_to_log(const char *path) {
   if (result != VAULT_OK)
     goto cleanup;
 
-  copy_buffer = malloc(1024 * 1024);
-  if (!copy_buffer) {
-    result = VAULT_ERR_MEMORY;
-    goto cleanup;
-  }
-
   uint64_t output_offset = log_header_size();
   for (uint32_t i = 0; i < g_vault.entry_count; i++) {
-    const vault_entry_t *source = &g_vault.entries[i];
-    vault_entry_t *destination = &entries[i];
-    if (source->chunk_count > 0) {
-      for (uint32_t c = 0; c < source->chunk_count; c++) {
-        uint64_t length = source->chunks[c].length;
-        destination->chunks[c].offset = output_offset;
-        result = copy_ciphertext_range(fd_in, source->chunks[c].offset,
-                                       length, fd_out, copy_buffer,
-                                       1024 * 1024);
-        if (result != VAULT_OK)
-          goto cleanup;
-        output_offset += length;
-      }
-    } else {
-      uint64_t length = source->data_length;
-      destination->data_offset = output_offset;
-      result = copy_ciphertext_range(fd_in, source->data_offset, length,
-                                     fd_out, copy_buffer, 1024 * 1024);
-      if (result != VAULT_OK)
-        goto cleanup;
-      output_offset += length;
-    }
+    result = copy_verified_entry(fd_in, fd_out, &entries[i], &output_offset);
+    if (result != VAULT_OK)
+      goto cleanup;
   }
 
-  const uint64_t sequence = 1;
+  const uint64_t sequence = initial_sequence();
   vault_random_bytes(index_key, sizeof(index_key));
-  result = log_wrap_index_key(g_vault.master_key, g_vault.vault_id, sequence,
-                              index_key, wrapped_index_key);
+  result = log_wrap_index_key(master, g_vault.vault_id, sequence, index_key,
+                              wrapped_index_key);
   if (result != VAULT_OK)
     goto cleanup;
-  result = build_log_index_record(
-      entries, g_vault.entry_count, index_key, g_vault.vault_id,
-      sequence, &index_record, &index_record_len);
+  result = build_log_index_record(entries, g_vault.entry_count, index_key,
+                                  g_vault.vault_id, sequence, &index_record,
+                                  &index_record_len);
   if (result != VAULT_OK)
     goto cleanup;
 
@@ -2220,11 +2150,11 @@ static int migrate_active_to_log(const char *path) {
   }
 
   vault_log_slot_t root;
-  result = log_fill_slot(
-      &root, sequence, g_vault.vault_id, g_vault.salt, g_vault.kdf_mem,
-      g_vault.kdf_iter, g_vault.kdf_parallel, g_vault.wrapped_mk,
-      wrapped_index_key, index_offset, index_record_len, committed_size,
-      g_vault.master_key);
+  result =
+      log_fill_slot(&root, sequence, g_vault.vault_id, g_vault.salt,
+                    g_vault.kdf_mem, g_vault.kdf_iter, g_vault.kdf_parallel,
+                    g_vault.wrapped_mk, wrapped_index_key, index_offset,
+                    index_record_len, committed_size, master);
   if (result != VAULT_OK)
     goto cleanup;
   result = log_write_slot(fd_out, 0, &root);
@@ -2235,15 +2165,48 @@ static int migrate_active_to_log(const char *path) {
     goto cleanup;
   }
 
-  close(fd_out);
+  vault_log_super_t checked_super;
+  vault_log_slot_t checked_root;
+  int pending;
+  struct stat st;
+  if (fstat(fd_out, &st) || (uint64_t)st.st_size != committed_size ||
+      log_read_super(fd_out, &checked_super) != VAULT_OK ||
+      log_inspect_slots(fd_out, &checked_super, committed_size, &checked_root,
+                        &pending) != VAULT_OK ||
+      pending || memcmp(&root, &checked_root, sizeof(root)) ||
+      !log_root_tag_valid(&checked_root, master) ||
+      verify_bytes(fd_out, index_offset, index_record, index_record_len) !=
+          VAULT_OK) {
+    result = VAULT_ERR_IO;
+    goto cleanup;
+  }
+  int close_result = close(fd_out);
   fd_out = -1;
+  if (close_result != 0) {
+    result = VAULT_ERR_IO;
+    goto cleanup;
+  }
   close(fd_in);
   fd_in = -1;
+  if (atomic_load(&interrupt_copies)) {
+    result = VAULT_ERR_NOT_OPEN;
+    goto cleanup;
+  }
+  if (!snapshot) {
+    result = checkpoint_root(path, &root, STAGE_ROOT);
+    if (result != VAULT_OK)
+      goto cleanup;
+  }
   if (rename(temp_path, path) != 0) {
     result = VAULT_ERR_IO;
     goto cleanup;
   }
   fsync_parent_dir(path);
+  if (snapshot)
+    goto cleanup;
+  g_vault.root_retirement_pending = seal_root(path, &root) != VAULT_OK;
+  if (g_vault.root_retirement_pending)
+    result = VAULT_ERR_RETIREMENT_PENDING;
 
   free_entries_array(g_vault.entries, g_vault.entry_count);
   g_vault.entries = entries;
@@ -2264,7 +2227,6 @@ cleanup:
   if (result != VAULT_OK && temp_path)
     unlink(temp_path);
   free(temp_path);
-  free(copy_buffer);
   vault_zeroize(index_key, sizeof(index_key));
   vault_zeroize(wrapped_index_key, sizeof(wrapped_index_key));
   if (index_record) {
@@ -2276,9 +2238,23 @@ cleanup:
   return result;
 }
 
+static int migrate_active_to_log(const char *path) {
+  return rewrite_log(path, 0);
+}
+
+int vault_clean_snapshot(const char *destination) {
+  if (!destination || access(destination, F_OK) == 0)
+    return VAULT_ERR_INVALID_PARAM;
+  if (!vault_ready())
+    return VAULT_ERR_STATE_MISMATCH;
+  return rewrite_log(destination, 1);
+}
+
 int vault_compact_storage(void) {
   if (!g_vault.is_open || !g_vault.path)
     return VAULT_ERR_NOT_OPEN;
+  if (!vault_ready())
+    return VAULT_ERR_STATE_MISMATCH;
   return migrate_active_to_log(g_vault.path);
 }
 
@@ -2328,7 +2304,7 @@ static int read_index(int fd, const uint8_t mk[VAULT_KEY_LEN]) {
   if (result != VAULT_OK) {
     vault_zeroize(plaintext, pt_len);
     free(plaintext);
-    return result;
+    return result == VAULT_ERR_AUTH_FAIL ? VAULT_ERR_CORRUPTED : result;
   }
 
   // Parse index
@@ -2363,282 +2339,31 @@ static uint32_t calculate_crc32(const uint8_t *data, size_t len) {
   return ~crc;
 }
 
-/**
- * Rewrite container file with provided entries and ciphertext payloads.
- * Updates offsets to pack data contiguously after header+index.
- */
-int vault_save_container(vault_entry_t *entries,
-                         const vault_payload_t *payloads,
-                         uint32_t entry_count) {
-  LOGI("vault_save_container: starting, entry_count=%u", entry_count);
-
-  if (!g_vault.is_open || !g_vault.path) {
-    LOGE("vault_save_container: vault not open");
-    return VAULT_ERR_NOT_OPEN;
-  }
-
-  // Calculate index sizes to determine data start offset
-  size_t pt_len = 0;
-  int result = calculate_index_plaintext_size(entries, entry_count, &pt_len);
-  if (result != VAULT_OK) {
-    LOGE("vault_save_container: calculate_index_plaintext_size failed with %d",
-         result);
+static int publish_root(int fd, uint32_t next, const vault_log_slot_t *root) {
+  int result = checkpoint_root(g_vault.path, root, STAGE_ROOT);
+  if (result != VAULT_OK)
     return result;
-  }
-  LOGI("vault_save_container: index pt_len=%zu", pt_len);
-
-  size_t ct_len = pt_len + VAULT_TAG_LEN;
-  size_t index_section_size = VAULT_NONCE_LEN + sizeof(uint64_t) + ct_len;
-
-  vault_header_t header;
-  memset(&header, 0, sizeof(header));
-  memcpy(header.magic, VAULT_MAGIC, VAULT_MAGIC_LEN);
-  header.version = VAULT_VERSION;
-  memcpy(header.vault_id, g_vault.vault_id, VAULT_ID_LEN);
-  memcpy(header.kdf_salt, g_vault.salt, VAULT_SALT_LEN);
-  if (g_vault.kdf_mem == 0 || g_vault.kdf_iter == 0) {
-    size_t kdf_mem;
-    uint32_t kdf_iter, kdf_parallel;
-    vault_get_kdf_params(&kdf_mem, &kdf_iter, &kdf_parallel);
-    header.kdf_mem = (uint32_t)kdf_mem;
-    header.kdf_iter = kdf_iter;
-    header.kdf_parallel = kdf_parallel;
-    g_vault.kdf_mem = header.kdf_mem;
-    g_vault.kdf_iter = header.kdf_iter;
-    g_vault.kdf_parallel = header.kdf_parallel;
-  } else {
-    header.kdf_mem = g_vault.kdf_mem;
-    header.kdf_iter = g_vault.kdf_iter;
-    header.kdf_parallel = g_vault.kdf_parallel;
-  }
-  header.wrapped_mk_len = (uint32_t)g_vault.wrapped_mk_len;
-
-  size_t header_size = header_total_size(&header);
-  uint64_t data_offset = header_size + index_section_size;
-
-  // Assign offsets based on payload sizes
-  for (uint32_t i = 0; i < entry_count; i++) {
-    vault_entry_t *entry = &entries[i];
-    const vault_payload_t *payload = &payloads[i];
-
-    // FIX: Use chunk_count > 0 to determine chunked storage
-    // Streaming import stores all large files as chunked, regardless of type
-    if (entry->chunk_count > 0) {
-      if (entry->chunk_count != payload->chunk_count) {
-        return VAULT_ERR_INVALID_PARAM;
-      }
-      for (uint32_t c = 0; c < entry->chunk_count; c++) {
-        entry->chunks[c].offset = data_offset;
-        entry->chunks[c].length = (uint32_t)payload->chunk_lens[c];
-        data_offset += payload->chunk_lens[c];
-      }
-    } else {
-      entry->data_offset = data_offset;
-      entry->data_length = payload->data_len;
-      data_offset += payload->data_len;
-    }
-  }
-
-  // Prepare index plaintext and ciphertext
-  uint8_t *index_pt = NULL;
-  uint8_t *index_ct = NULL;
-  uint8_t index_nonce[VAULT_NONCE_LEN];
-  char *temp_path = NULL;
-  int fd = -1;
-
-  result = serialize_index(entries, entry_count, &index_pt, &pt_len);
-  if (result != VAULT_OK)
-    goto cleanup_buffers;
-
-  ct_len = pt_len + VAULT_TAG_LEN;
-  index_ct = malloc(ct_len);
-  if (!index_ct) {
-    result = VAULT_ERR_MEMORY;
-    goto cleanup_buffers;
-  }
-
-  result = vault_aead_encrypt(g_vault.master_key, NULL, NULL, 0, index_pt,
-                              pt_len, index_ct, index_nonce);
-  if (result != VAULT_OK)
-    goto cleanup_buffers;
-
-  // Write to temp file
-  size_t path_len = strlen(g_vault.path);
-  temp_path = malloc(path_len + 5);
-  if (!temp_path) {
-    result = VAULT_ERR_MEMORY;
-    goto cleanup_buffers;
-  }
-  snprintf(temp_path, path_len + 5, "%s.tmp", g_vault.path);
-  LOGI("vault_save_container: opening temp file %s", temp_path);
-
-  fd = open(temp_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-  if (fd < 0) {
-    LOGE("vault_save_container: failed to open temp file, errno=%d", errno);
-    result = VAULT_ERR_IO;
-    goto cleanup_buffers;
-  }
-  LOGI("vault_save_container: temp file opened, fd=%d", fd);
-
-  // Write header
-  LOGI("vault_save_container: writing header");
-  if (write(fd, &header, sizeof(header)) != sizeof(header)) {
-    LOGE("vault_save_container: failed to write header");
-    result = VAULT_ERR_IO;
-    goto write_cleanup;
-  }
-  if (write(fd, g_vault.wrapped_mk, g_vault.wrapped_mk_len) !=
-      (ssize_t)g_vault.wrapped_mk_len) {
-    LOGE("vault_save_container: failed to write wrapped_mk");
-    result = VAULT_ERR_IO;
-    goto write_cleanup;
-  }
-
-  uint32_t crc = calculate_crc32((uint8_t *)&header, sizeof(header));
-  if (write(fd, &crc, sizeof(crc)) != sizeof(crc)) {
-    LOGE("vault_save_container: failed to write crc");
-    result = VAULT_ERR_IO;
-    goto write_cleanup;
-  }
-  LOGI("vault_save_container: header written");
-
-  // Write index section
-  LOGI("vault_save_container: writing index section");
-  uint64_t ct_len_u64 = ct_len;
-  if (write(fd, index_nonce, VAULT_NONCE_LEN) != VAULT_NONCE_LEN ||
-      write(fd, &ct_len_u64, sizeof(ct_len_u64)) != sizeof(ct_len_u64) ||
-      write(fd, index_ct, ct_len) != (ssize_t)ct_len) {
-    LOGE("vault_save_container: failed to write index section");
-    result = VAULT_ERR_IO;
-    goto write_cleanup;
-  }
-  LOGI("vault_save_container: index section written");
-
-  // Write data payloads
-  LOGI("vault_save_container: writing %u data payloads", entry_count);
-  for (uint32_t i = 0; i < entry_count; i++) {
-    const vault_entry_t *entry = &entries[i];
-    const vault_payload_t *payload = &payloads[i];
-
-    // FIX: Use chunk_count > 0 to determine chunked storage
-    if (entry->chunk_count > 0) {
-      for (uint32_t c = 0; c < payload->chunk_count; c++) {
-        if (write(fd, payload->chunks[c], payload->chunk_lens[c]) !=
-            (ssize_t)payload->chunk_lens[c]) {
-          LOGE("vault_save_container: failed to write chunk %u/%u", c, i);
-          result = VAULT_ERR_IO;
-          goto write_cleanup;
-        }
-      }
-    } else {
-      if (write(fd, payload->data, payload->data_len) !=
-          (ssize_t)payload->data_len) {
-        LOGE("vault_save_container: failed to write payload %u", i);
-        result = VAULT_ERR_IO;
-        goto write_cleanup;
-      }
-    }
-  }
-  LOGI("vault_save_container: payloads written");
-
-  // Sync data before computing hash
-  fsync(fd);
-  LOGI("vault_save_container: computing integrity hash");
-
-  // Compute SHA256 hash of entire file content and append it
-  {
-    // Get current file size
-    off_t current_pos = lseek(fd, 0, SEEK_CUR);
-    if (current_pos < 0) {
-      LOGE("vault_save_container: lseek failed");
-      result = VAULT_ERR_IO;
-      goto write_cleanup;
-    }
-    LOGI("vault_save_container: file size before hash = %lld",
-         (long long)current_pos);
-    // Read entire file for hashing
-    lseek(fd, 0, SEEK_SET);
-
-    crypto_hash_sha256_state hash_state;
-    crypto_hash_sha256_init(&hash_state);
-
-    uint8_t hash_buffer[64 * 1024];
-    uint64_t remaining = (uint64_t)current_pos;
-
-    while (remaining > 0) {
-      size_t to_read = remaining > sizeof(hash_buffer)
-                           ? sizeof(hash_buffer)
-                           : (size_t)remaining;
-      ssize_t read_len = read(fd, hash_buffer, to_read);
-      if (read_len <= 0) {
-        result = VAULT_ERR_IO;
-        goto write_cleanup;
-      }
-      crypto_hash_sha256_update(&hash_state, hash_buffer, read_len);
-      remaining -= read_len;
-    }
-
-    uint8_t file_hash[VAULT_HASH_LEN];
-    crypto_hash_sha256_final(&hash_state, file_hash);
-
-    // Seek back to end and write hash
-    lseek(fd, 0, SEEK_END);
-    if (write(fd, file_hash, VAULT_HASH_LEN) != VAULT_HASH_LEN) {
-      result = VAULT_ERR_IO;
-      goto write_cleanup;
-    }
-
-    LOGI("Container hash computed and appended (SHA256)");
-  }
-
-  // Sync and replace
-  fsync(fd);
-  close(fd);
-  fd = -1;
-
-  if (rename(temp_path, g_vault.path) != 0) {
-    unlink(temp_path);
-    free(temp_path);
-    temp_path = NULL;
-    result = VAULT_ERR_IO;
-    goto cleanup_buffers;
-  }
-  fsync_parent_dir(g_vault.path);
-
-  free(temp_path);
-  temp_path = NULL;
-  g_vault.total_size = data_offset;
-  g_vault.free_space = 0;
-
-  result = VAULT_OK;
-
-write_cleanup:
-  if (fd >= 0) {
-    close(fd);
-    if (temp_path) {
-      unlink(temp_path);
-      free(temp_path);
-      temp_path = NULL;
-    }
-  }
-cleanup_buffers:
-  if (index_pt) {
-    vault_zeroize(index_pt, pt_len);
-    free(index_pt);
-  }
-  if (index_ct) {
-    vault_zeroize(index_ct, ct_len);
-    free(index_ct);
-  }
-  if (temp_path) {
-    free(temp_path);
-  }
-  return result;
+  uint64_t first = sizeof(vault_log_super_t);
+  if (log_write_slot(fd, next, root) != VAULT_OK || fsync(fd) != 0 ||
+      verify_bytes(fd, first + next * sizeof(*root), (const uint8_t *)root,
+                   sizeof(*root)) != VAULT_OK)
+    return VAULT_ERR_IO;
+  int mirrored = log_write_slot(fd, 1 - next, root) == VAULT_OK &&
+                 fsync(fd) == 0 &&
+                 verify_bytes(fd, first + (1 - next) * sizeof(*root),
+                              (const uint8_t *)root, sizeof(*root)) == VAULT_OK;
+  int sealed = seal_root(g_vault.path, root) == VAULT_OK;
+  g_vault.root_retirement_pending = !mirrored || !sealed;
+  return g_vault.root_retirement_pending ? VAULT_ERR_RETIREMENT_PENDING
+                                         : VAULT_OK;
 }
 
-static int log_commit_index_with_credentials(
-    const uint8_t salt[VAULT_SALT_LEN], uint32_t kdf_mem, uint32_t kdf_iter,
-    uint32_t kdf_parallel, const uint8_t wrapped_mk[WRAPPED_MK_SIZE]) {
+// A credential change prepares replacement wrappers in a private copy of
+// the index. Keep the original session until the first root is durable.
+static int log_commit_index(const uint8_t *new_master, const uint8_t *salt,
+                            const uint8_t *wrapped_mk) {
+  const uint8_t *master = new_master ? new_master : g_vault.master_key;
+  vault_entry_t *copy = NULL;
   if (g_vault.container_format != VAULT_CONTAINER_LOG ||
       g_vault.commit_sequence == UINT64_MAX) {
     return VAULT_ERR_CORRUPTED;
@@ -2650,17 +2375,24 @@ static int log_commit_index_with_credentials(
   size_t index_record_len = 0;
   uint8_t index_key[VAULT_KEY_LEN] = {0};
   uint8_t wrapped_index_key[WRAPPED_INDEX_KEY_SIZE] = {0};
-  int retirement_pending = 0;
   uint64_t sequence = g_vault.commit_sequence + 1;
 
+  if (new_master) {
+    result = clone_entries(g_vault.entries, g_vault.entry_count, &copy);
+    if (result != VAULT_OK)
+      goto cleanup;
+    result = rewrap_file_keys(copy, new_master);
+    if (result != VAULT_OK)
+      goto cleanup;
+  }
   vault_random_bytes(index_key, sizeof(index_key));
-  result = log_wrap_index_key(g_vault.master_key, g_vault.vault_id, sequence,
-                              index_key, wrapped_index_key);
+  result = log_wrap_index_key(master, g_vault.vault_id, sequence, index_key,
+                              wrapped_index_key);
   if (result != VAULT_OK)
     goto cleanup;
   result = build_log_index_record(
-      g_vault.entries, g_vault.entry_count, index_key, g_vault.vault_id,
-      sequence, &index_record, &index_record_len);
+      new_master ? copy : g_vault.entries, g_vault.entry_count, index_key,
+      g_vault.vault_id, sequence, &index_record, &index_record_len);
   if (result != VAULT_OK)
     goto cleanup;
 
@@ -2669,15 +2401,29 @@ static int log_commit_index_with_credentials(
     result = VAULT_ERR_IO;
     goto cleanup;
   }
-  if (ftruncate(fd, (off_t)g_vault.committed_size) != 0 ||
-      lseek(fd, (off_t)g_vault.committed_size, SEEK_SET) < 0) {
+  if (g_vault.root_retirement_pending || !matches_session(fd)) {
+    result = VAULT_ERR_STATE_MISMATCH;
+    goto cleanup;
+  }
+  if (lseek(fd, (off_t)g_vault.committed_size, SEEK_SET) < 0) {
     result = VAULT_ERR_IO;
     goto cleanup;
   }
 
+  struct statvfs space;
+  if (fstatvfs(fd, &space) != 0 || !space.f_frsize) {
+    result = VAULT_ERR_IO;
+    goto cleanup;
+  }
+  if (index_record_len / space.f_frsize + 2 >= space.f_bavail) {
+    result = VAULT_ERR_NO_SPACE;
+    goto cleanup;
+  }
   uint64_t index_offset = g_vault.committed_size;
   result = write_all(fd, index_record, index_record_len);
-  if (result != VAULT_OK || fsync(fd) != 0) {
+  if (result != VAULT_OK || fsync(fd) != 0 ||
+      verify_bytes(fd, index_offset, index_record, index_record_len) !=
+          VAULT_OK) {
     result = VAULT_ERR_IO;
     goto cleanup;
   }
@@ -2685,44 +2431,33 @@ static int log_commit_index_with_credentials(
   uint64_t committed_size = index_offset + index_record_len;
   uint32_t next_slot = (g_vault.active_root_slot + 1) % VAULT_LOG_SLOT_COUNT;
   vault_log_slot_t root;
-  result = log_fill_slot(&root, sequence, g_vault.vault_id, salt, kdf_mem,
-                         kdf_iter, kdf_parallel, wrapped_mk,
-                         wrapped_index_key, index_offset, index_record_len,
-                         committed_size,
-                         g_vault.master_key);
+  result = log_fill_slot(
+      &root, sequence, g_vault.vault_id, salt, g_vault.kdf_mem,
+      g_vault.kdf_iter, g_vault.kdf_parallel, wrapped_mk, wrapped_index_key,
+      index_offset, index_record_len, committed_size, master);
   if (result != VAULT_OK)
     goto cleanup;
-  result = log_write_slot(fd, next_slot, &root);
-  if (result != VAULT_OK || fsync(fd) != 0) {
-    result = VAULT_ERR_IO;
+  result = publish_root(fd, next_slot, &root);
+  if (result != VAULT_OK && result != VAULT_ERR_RETIREMENT_PENDING)
     goto cleanup;
-  }
 
-  // The new root is already durable. Mirror it over the previous slot so old
-  // credentials and old per-commit index keys are not retained in the live
-  // container. A failed mirror is healed on the next authenticated open.
-  int mirror_result = log_write_slot(fd, g_vault.active_root_slot, &root);
-  if (mirror_result != VAULT_OK || fsync(fd) != 0) {
-    LOGE("log_commit_index: failed to mirror committed root slot");
-    retirement_pending = 1;
+  if (new_master) {
+    free_entries_array(g_vault.entries, g_vault.entry_count);
+    g_vault.entries = copy;
+    copy = NULL;
+    memcpy(g_vault.master_key, master, VAULT_KEY_LEN);
+    memcpy(g_vault.salt, salt, VAULT_SALT_LEN);
+    memcpy(g_vault.wrapped_mk, wrapped_mk, WRAPPED_MK_SIZE);
   }
-  g_vault.root_retirement_pending = retirement_pending;
-
-  memcpy(g_vault.salt, salt, VAULT_SALT_LEN);
-  memcpy(g_vault.wrapped_mk, wrapped_mk, WRAPPED_MK_SIZE);
-  g_vault.wrapped_mk_len = WRAPPED_MK_SIZE;
-  g_vault.kdf_mem = kdf_mem;
-  g_vault.kdf_iter = kdf_iter;
-  g_vault.kdf_parallel = kdf_parallel;
   g_vault.commit_sequence = sequence;
   g_vault.committed_size = committed_size;
   g_vault.index_offset = index_offset;
   g_vault.index_length = index_record_len;
   g_vault.active_root_slot = next_slot;
   log_refresh_metrics();
-  result = retirement_pending ? VAULT_ERR_RETIREMENT_PENDING : VAULT_OK;
 
 cleanup:
+  free_entries_array(copy, g_vault.entry_count);
   if (fd >= 0)
     close(fd);
   if (index_record) {
@@ -2745,16 +2480,16 @@ int vault_verify_password(const uint8_t *passphrase, size_t pass_len) {
   uint8_t kek[VAULT_KEY_LEN];
   uint8_t candidate_mk[VAULT_KEY_LEN];
   size_t candidate_len = 0;
-  int result = vault_kdf_derive_with_params(
-      passphrase, pass_len, g_vault.salt, g_vault.kdf_mem,
-      g_vault.kdf_iter, kek);
+  int result =
+      vault_kdf_derive_with_params(passphrase, pass_len, g_vault.salt,
+                                   g_vault.kdf_mem, g_vault.kdf_iter, kek);
   if (result == VAULT_OK) {
     result = vault_aead_decrypt(
         kek, g_vault.wrapped_mk, g_vault.vault_id, VAULT_ID_LEN,
-        g_vault.wrapped_mk + VAULT_NONCE_LEN,
-        VAULT_KEY_LEN + VAULT_TAG_LEN, candidate_mk, VAULT_KEY_LEN,
-        &candidate_len);
-    if (result != VAULT_OK || candidate_len != VAULT_KEY_LEN) {
+        g_vault.wrapped_mk + VAULT_NONCE_LEN, VAULT_KEY_LEN + VAULT_TAG_LEN,
+        candidate_mk, VAULT_KEY_LEN, &candidate_len);
+    if (result != VAULT_OK || candidate_len != VAULT_KEY_LEN ||
+        sodium_memcmp(candidate_mk, g_vault.master_key, VAULT_KEY_LEN) != 0) {
       result = VAULT_ERR_AUTH_FAIL;
     }
   }
@@ -2779,538 +2514,55 @@ int vault_change_password(const uint8_t *old_passphrase, size_t old_pass_len,
     return VAULT_ERR_NOT_OPEN;
   }
 
-  int result = VAULT_OK;
-  int fd_in = -1;
-  int fd_out = -1;
-  char *temp_path = NULL;
-  uint8_t old_kek[VAULT_KEY_LEN];
-  uint8_t new_kek[VAULT_KEY_LEN];
+  if (!vault_ready())
+    return VAULT_ERR_STATE_MISMATCH;
+  if (old_pass_len == new_pass_len &&
+      sodium_memcmp(old_passphrase, new_passphrase, new_pass_len) == 0)
+    return VAULT_ERR_INVALID_PARAM;
+  int result = vault_verify_password(old_passphrase, old_pass_len);
+  if (result != VAULT_OK)
+    return result;
+
+  uint8_t new_master[VAULT_KEY_LEN] = {0};
+  uint8_t new_kek[VAULT_KEY_LEN] = {0};
   uint8_t new_salt[VAULT_SALT_LEN];
   uint8_t new_wrapped_mk[WRAPPED_MK_SIZE];
   uint8_t nonce[VAULT_NONCE_LEN];
-  uint8_t decrypted_mk[VAULT_KEY_LEN];
-  uint32_t kdf_mem = g_vault.kdf_mem;
-  uint32_t kdf_iter = g_vault.kdf_iter;
-  uint32_t kdf_parallel = g_vault.kdf_parallel;
-
-  LOGI("vault_change_password: Verifying old password...");
-
-  if (kdf_mem == 0 || kdf_iter == 0) {
-    size_t mem_tmp;
-    uint32_t iter_tmp, parallel_tmp;
-    vault_get_kdf_params(&mem_tmp, &iter_tmp, &parallel_tmp);
-    kdf_mem = (uint32_t)mem_tmp;
-    kdf_iter = iter_tmp;
-    kdf_parallel = parallel_tmp;
-  }
-
-  // Step 1: Verify old password by deriving KEK and decrypting wrapped MK
-  result = vault_kdf_derive_with_params(
-      old_passphrase, old_pass_len, g_vault.salt, kdf_mem, kdf_iter, old_kek);
-  if (result != VAULT_OK) {
-    LOGE("vault_change_password: Failed to derive old KEK");
-    goto cleanup;
-  }
-
-  // Decrypt wrapped MK to verify old password
-  // wrapped_mk = nonce (24) || ciphertext (32 + 16 tag)
-  size_t decrypted_len;
-  result = vault_aead_decrypt(old_kek,
-                              g_vault.wrapped_mk, // nonce is first 24 bytes
-                              g_vault.vault_id, VAULT_ID_LEN, // AAD
-                              g_vault.wrapped_mk + VAULT_NONCE_LEN,
-                              VAULT_KEY_LEN + VAULT_TAG_LEN, // ciphertext
-                              decrypted_mk, VAULT_KEY_LEN, &decrypted_len);
-
-  if (result != VAULT_OK) {
-    LOGE("vault_change_password: Old password verification failed");
-    result = VAULT_ERR_AUTH_FAIL;
-    goto cleanup;
-  }
-
-  // Verify decrypted MK matches current MK in memory
-  if (sodium_memcmp(decrypted_mk, g_vault.master_key, VAULT_KEY_LEN) != 0) {
-    LOGE("vault_change_password: Decrypted MK doesn't match");
-    result = VAULT_ERR_AUTH_FAIL;
-    goto cleanup;
-  }
-
-  LOGI("vault_change_password: Old password verified, generating new "
-       "credentials...");
-
-  // Step 2: Generate new salt
   vault_random_bytes(new_salt, VAULT_SALT_LEN);
-
-  // Step 3: Derive new KEK from new password
-  result = vault_kdf_derive_with_params(new_passphrase, new_pass_len, new_salt,
-                                        kdf_mem, kdf_iter, new_kek);
-  if (result != VAULT_OK) {
-    LOGE("vault_change_password: Failed to derive new KEK");
-    goto cleanup;
-  }
-
-  // Step 4: Wrap MK with new KEK
-  vault_random_bytes(nonce, VAULT_NONCE_LEN);
-  memcpy(new_wrapped_mk, nonce, VAULT_NONCE_LEN);
-
   result =
-      vault_aead_encrypt(new_kek, nonce, g_vault.vault_id, VAULT_ID_LEN, // AAD
-                         g_vault.master_key, VAULT_KEY_LEN,
-                         new_wrapped_mk + VAULT_NONCE_LEN, nonce);
-  if (result != VAULT_OK) {
-    LOGE("vault_change_password: Failed to wrap MK with new KEK");
+      vault_kdf_derive_with_params(new_passphrase, new_pass_len, new_salt,
+                                   g_vault.kdf_mem, g_vault.kdf_iter, new_kek);
+  if (result != VAULT_OK)
     goto cleanup;
-  }
 
-  LOGI("vault_change_password: Rewriting vault header...");
-
-  if (g_vault.container_format == VAULT_CONTAINER_LOG) {
-    result = log_commit_index_with_credentials(
-        new_salt, kdf_mem, kdf_iter, kdf_parallel, new_wrapped_mk);
-    if (result == VAULT_OK || result == VAULT_ERR_RETIREMENT_PENDING)
-      LOGI("vault_change_password: Password changed successfully");
+  // Rotate the master key only. Existing file keys and ciphertext stay put.
+  vault_random_bytes(new_master, sizeof(new_master));
+  result = vault_aead_encrypt(new_kek, NULL, g_vault.vault_id, VAULT_ID_LEN,
+                              new_master, sizeof(new_master),
+                              new_wrapped_mk + VAULT_NONCE_LEN, nonce);
+  if (result != VAULT_OK)
     goto cleanup;
-  }
-
-  // Step 5: Stream-rewrite vault header and rehash without loading full file
-  fd_in = open(g_vault.path, O_RDONLY);
-  if (fd_in < 0) {
-    LOGE("vault_change_password: Failed to open vault for reading");
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  struct stat st;
-  if (fstat(fd_in, &st) != 0) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  uint64_t file_size = (uint64_t)st.st_size;
-  uint64_t content_size =
-      (file_size > VAULT_HASH_LEN) ? file_size - VAULT_HASH_LEN : file_size;
-
-  vault_header_t header;
-  memset(&header, 0, sizeof(header));
-  memcpy(header.magic, VAULT_MAGIC, VAULT_MAGIC_LEN);
-  header.version = VAULT_VERSION;
-  memcpy(header.vault_id, g_vault.vault_id, VAULT_ID_LEN);
-  memcpy(header.kdf_salt, new_salt, VAULT_SALT_LEN);
-  header.kdf_mem = kdf_mem;
-  header.kdf_iter = kdf_iter;
-  header.kdf_parallel = kdf_parallel;
-  header.wrapped_mk_len = WRAPPED_MK_SIZE;
-
-  size_t header_size = header_total_size(&header);
-  if (content_size < header_size) {
-    result = VAULT_ERR_CORRUPTED;
-    goto cleanup;
-  }
-
-  // Step 6: Write to temp file and atomic rename
-  size_t path_len = strlen(g_vault.path);
-  temp_path = malloc(path_len + 5);
-  if (!temp_path) {
-    result = VAULT_ERR_MEMORY;
-    goto cleanup;
-  }
-  snprintf(temp_path, path_len + 5, "%s.tmp", g_vault.path);
-
-  fd_out = open(temp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  if (fd_out < 0) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  // Write header + wrapped MK + CRC
-  if (write(fd_out, &header, sizeof(header)) != sizeof(header)) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-  if (write(fd_out, new_wrapped_mk, WRAPPED_MK_SIZE) != WRAPPED_MK_SIZE) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  uint32_t new_crc = calculate_crc32((uint8_t *)&header, sizeof(header));
-  if (write(fd_out, &new_crc, sizeof(new_crc)) != sizeof(new_crc)) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  // Compute new SHA256 hash and append (streaming)
-  {
-    crypto_hash_sha256_state hash_state;
-    crypto_hash_sha256_init(&hash_state);
-    crypto_hash_sha256_update(&hash_state, (uint8_t *)&header, sizeof(header));
-    crypto_hash_sha256_update(&hash_state, new_wrapped_mk, WRAPPED_MK_SIZE);
-    crypto_hash_sha256_update(&hash_state, (uint8_t *)&new_crc,
-                              sizeof(new_crc));
-
-    if (lseek(fd_in, header_size, SEEK_SET) < 0) {
-      result = VAULT_ERR_IO;
-      goto cleanup;
-    }
-
-    uint64_t remaining = content_size - header_size;
-    uint8_t buffer[64 * 1024];
-    while (remaining > 0) {
-      size_t to_read =
-          remaining > sizeof(buffer) ? sizeof(buffer) : (size_t)remaining;
-      ssize_t read_len = read(fd_in, buffer, to_read);
-      if (read_len <= 0) {
-        result = VAULT_ERR_IO;
-        goto cleanup;
-      }
-      if (write(fd_out, buffer, read_len) != read_len) {
-        result = VAULT_ERR_IO;
-        goto cleanup;
-      }
-      crypto_hash_sha256_update(&hash_state, buffer, read_len);
-      remaining -= read_len;
-    }
-
-    uint8_t new_file_hash[VAULT_HASH_LEN];
-    crypto_hash_sha256_final(&hash_state, new_file_hash);
-
-    if (write(fd_out, new_file_hash, VAULT_HASH_LEN) != VAULT_HASH_LEN) {
-      result = VAULT_ERR_IO;
-      goto cleanup;
-    }
-    LOGI("vault_change_password: Integrity hash updated");
-  }
-
-  fsync(fd_out);
-  close(fd_out);
-  fd_out = -1;
-  close(fd_in);
-  fd_in = -1;
-
-  if (rename(temp_path, g_vault.path) != 0) {
-    LOGE("vault_change_password: Failed to rename temp file");
-    unlink(temp_path);
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-  fsync_parent_dir(g_vault.path);
-
-  // Step 8: Update in-memory state
-  memcpy(g_vault.salt, new_salt, VAULT_SALT_LEN);
-  memcpy(g_vault.wrapped_mk, new_wrapped_mk, WRAPPED_MK_SIZE);
-  g_vault.wrapped_mk_len = WRAPPED_MK_SIZE;
-  g_vault.kdf_mem = kdf_mem;
-  g_vault.kdf_iter = kdf_iter;
-  g_vault.kdf_parallel = kdf_parallel;
-
-  LOGI("vault_change_password: Password changed successfully");
-  result = VAULT_OK;
+  memcpy(new_wrapped_mk, nonce, sizeof(nonce));
+  result = log_commit_index(new_master, new_salt, new_wrapped_mk);
 
 cleanup:
-  vault_zeroize(old_kek, VAULT_KEY_LEN);
+  vault_zeroize(new_master, sizeof(new_master));
   vault_zeroize(new_kek, VAULT_KEY_LEN);
-  vault_zeroize(decrypted_mk, VAULT_KEY_LEN);
   vault_zeroize(new_wrapped_mk, WRAPPED_MK_SIZE);
-
-  if (fd_in >= 0) {
-    close(fd_in);
-  }
-  if (fd_out >= 0) {
-    close(fd_out);
-  }
-  if (temp_path) {
-    unlink(temp_path);
-    free(temp_path);
-  }
 
   return result;
 }
 
-static int log_commit_current_index(void) {
-  return log_commit_index_with_credentials(
-      g_vault.salt, g_vault.kdf_mem, g_vault.kdf_iter,
-      g_vault.kdf_parallel, g_vault.wrapped_mk);
-}
-
-// ============================================================================
-// Index-only operations
-// ============================================================================
-
-/**
- * Save only the index section without touching data blobs.
- * PERFORMANCE: Uses in-place update when possible, avoiding O(n) data copy.
- * SECURITY: AEAD encryption provides integrity - hash is optional.
- */
+// Appending a new authenticated index does not rewrite payloads.
 int vault_save_index_only(void) {
   if (!g_vault.is_open || !g_vault.path) {
     LOGE("vault_save_index_only: vault not open");
     return VAULT_ERR_NOT_OPEN;
   }
 
-  if (g_vault.container_format == VAULT_CONTAINER_LOG)
-    return log_commit_current_index();
-
-  int result = VAULT_OK;
-  int fd = -1;
-  uint8_t *index_pt = NULL;
-  uint8_t *index_ct = NULL;
-  size_t pt_len = 0;
-  size_t ct_len = 0;
-  uint8_t index_nonce[VAULT_NONCE_LEN];
-  vault_entry_t *entries_copy = NULL;
-
-  LOGI("vault_save_index_only: starting for %u entries", g_vault.entry_count);
-
-  result = clone_entries(g_vault.entries, g_vault.entry_count, &entries_copy);
-  if (result != VAULT_OK)
-    return result;
-
-  // Serialize new index
-  result = serialize_index(entries_copy, g_vault.entry_count, &index_pt,
-                           &pt_len);
-  if (result != VAULT_OK) {
-    goto cleanup;
-  }
-
-  ct_len = pt_len + VAULT_TAG_LEN;
-  index_ct = malloc(ct_len);
-  if (!index_ct) {
-    result = VAULT_ERR_MEMORY;
-    goto cleanup;
-  }
-
-  result = vault_aead_encrypt(g_vault.master_key, NULL, NULL, 0, index_pt,
-                              pt_len, index_ct, index_nonce);
-  vault_zeroize(index_pt, pt_len);
-  free(index_pt);
-  index_pt = NULL;
-
-  if (result != VAULT_OK) {
-    goto cleanup;
-  }
-
-  // Open file for read+write
-  fd = open(g_vault.path, O_RDWR);
-  if (fd < 0) {
-    LOGE("vault_save_index_only: failed to open vault for write");
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  struct stat st;
-  if (fstat(fd, &st) != 0) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  // Calculate header size
-  vault_header_t header;
-  memset(&header, 0, sizeof(header));
-  header.wrapped_mk_len = (uint32_t)g_vault.wrapped_mk_len;
-  size_t header_size = header_total_size(&header);
-
-  // Read old index section size
-  lseek(fd, header_size, SEEK_SET);
-  uint8_t old_idx_nonce[VAULT_NONCE_LEN];
-  uint64_t old_idx_ct_len;
-  if (read(fd, old_idx_nonce, VAULT_NONCE_LEN) != VAULT_NONCE_LEN ||
-      read(fd, &old_idx_ct_len, sizeof(old_idx_ct_len)) !=
-          sizeof(old_idx_ct_len)) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  size_t old_index_section_size =
-      VAULT_NONCE_LEN + sizeof(uint64_t) + old_idx_ct_len;
-  size_t new_index_section_size = VAULT_NONCE_LEN + sizeof(uint64_t) + ct_len;
-
-  // SLOW PATH: Index size changed - need to adjust offsets
-  // But still avoid copying data by using file truncation + append
-  LOGI("vault_save_index_only: SLOW PATH - index size changed (%zu -> %zu)",
-       old_index_section_size, new_index_section_size);
-
-  int64_t offset_delta =
-      (int64_t)new_index_section_size - (int64_t)old_index_section_size;
-
-  // Adjust entry offsets
-  for (uint32_t i = 0; i < g_vault.entry_count; i++) {
-    vault_entry_t *entry = &entries_copy[i];
-    if (entry->chunk_count > 0) {
-      for (uint32_t c = 0; c < entry->chunk_count; c++) {
-        int64_t adjusted = (int64_t)entry->chunks[c].offset + offset_delta;
-        if (adjusted < 0) {
-          result = VAULT_ERR_CORRUPTED;
-          goto cleanup;
-        }
-        entry->chunks[c].offset = (uint64_t)adjusted;
-      }
-    } else {
-      int64_t adjusted = (int64_t)entry->data_offset + offset_delta;
-      if (adjusted < 0) {
-        result = VAULT_ERR_CORRUPTED;
-        goto cleanup;
-      }
-      entry->data_offset = (uint64_t)adjusted;
-    }
-  }
-
-  // Re-serialize with adjusted offsets
-  vault_zeroize(index_ct, ct_len);
-  free(index_ct);
-  index_ct = NULL;
-
-  result = serialize_index(entries_copy, g_vault.entry_count, &index_pt,
-                           &pt_len);
-  if (result != VAULT_OK) {
-    goto cleanup;
-  }
-
-  ct_len = pt_len + VAULT_TAG_LEN;
-  index_ct = malloc(ct_len);
-  if (!index_ct) {
-    result = VAULT_ERR_MEMORY;
-    goto cleanup;
-  }
-
-  result = vault_aead_encrypt(g_vault.master_key, NULL, NULL, 0, index_pt,
-                              pt_len, index_ct, index_nonce);
-  vault_zeroize(index_pt, pt_len);
-  free(index_pt);
-  index_pt = NULL;
-
-  if (result != VAULT_OK) {
-    goto cleanup;
-  }
-
-  // Unfortunately for size change, we need temp file approach
-  // because we can't shift data blobs in place efficiently
-  uint64_t file_size = (uint64_t)st.st_size;
-  uint64_t content_size =
-      (file_size > VAULT_HASH_LEN) ? file_size - VAULT_HASH_LEN : file_size;
-  uint64_t data_start = header_size + old_index_section_size;
-  uint64_t data_size =
-      (content_size > data_start) ? content_size - data_start : 0;
-
-  // Create temp file
-  size_t path_len = strlen(g_vault.path);
-  char *temp_path = malloc(path_len + 5);
-  if (!temp_path) {
-    result = VAULT_ERR_MEMORY;
-    goto cleanup;
-  }
-  snprintf(temp_path, path_len + 5, "%s.tmp", g_vault.path);
-
-  int fd_out = open(temp_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-  if (fd_out < 0) {
-    free(temp_path);
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  // Write header
-  memcpy(header.magic, VAULT_MAGIC, VAULT_MAGIC_LEN);
-  header.version = VAULT_VERSION;
-  memcpy(header.vault_id, g_vault.vault_id, VAULT_ID_LEN);
-  memcpy(header.kdf_salt, g_vault.salt, VAULT_SALT_LEN);
-  header.kdf_mem = g_vault.kdf_mem;
-  header.kdf_iter = g_vault.kdf_iter;
-  header.kdf_parallel = g_vault.kdf_parallel;
-
-  if (write(fd_out, &header, sizeof(header)) != sizeof(header) ||
-      write(fd_out, g_vault.wrapped_mk, g_vault.wrapped_mk_len) !=
-          (ssize_t)g_vault.wrapped_mk_len) {
-    close(fd_out);
-    unlink(temp_path);
-    free(temp_path);
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  uint32_t crc = calculate_crc32((uint8_t *)&header, sizeof(header));
-  write(fd_out, &crc, sizeof(crc));
-
-  // Write index
-  uint64_t ct_len_u64 = ct_len;
-  if (write(fd_out, index_nonce, VAULT_NONCE_LEN) != VAULT_NONCE_LEN ||
-      write(fd_out, &ct_len_u64, sizeof(ct_len_u64)) != sizeof(ct_len_u64) ||
-      write(fd_out, index_ct, ct_len) != (ssize_t)ct_len) {
-    close(fd_out);
-    unlink(temp_path);
-    free(temp_path);
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  // Copy data with 256KB buffer for speed
-  if (data_size > 0) {
-    lseek(fd, data_start, SEEK_SET);
-    uint8_t buffer[256 * 1024]; // 256KB buffer for faster copy
-    uint64_t remaining = data_size;
-    while (remaining > 0) {
-      size_t to_read =
-          remaining > sizeof(buffer) ? sizeof(buffer) : (size_t)remaining;
-      ssize_t read_len = read(fd, buffer, to_read);
-      if (read_len <= 0) {
-        close(fd_out);
-        unlink(temp_path);
-        free(temp_path);
-        result = VAULT_ERR_IO;
-        goto cleanup;
-      }
-      if (write(fd_out, buffer, read_len) != read_len) {
-        close(fd_out);
-        unlink(temp_path);
-        free(temp_path);
-        result = VAULT_ERR_IO;
-        goto cleanup;
-      }
-      remaining -= read_len;
-    }
-  }
-
-  result = append_integrity_hash(fd_out);
-  if (result != VAULT_OK) {
-    close(fd_out);
-    unlink(temp_path);
-    free(temp_path);
-    goto cleanup;
-  }
-
-  fsync(fd_out);
-  close(fd_out);
-
-  // Atomic rename
-  if (rename(temp_path, g_vault.path) != 0) {
-    unlink(temp_path);
-    free(temp_path);
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-  fsync_parent_dir(g_vault.path);
-  free(temp_path);
-
-  free_entries_array(g_vault.entries, g_vault.entry_count);
-  g_vault.entries = entries_copy;
-  entries_copy = NULL;
-
-  LOGI("vault_save_index_only: SLOW PATH complete");
-  result = VAULT_OK;
-
-cleanup:
-  if (fd >= 0)
-    close(fd);
-  if (index_ct) {
-    vault_zeroize(index_ct, ct_len);
-    free(index_ct);
-  }
-  if (index_pt) {
-    vault_zeroize(index_pt, pt_len);
-    free(index_pt);
-  }
-  if (entries_copy) {
-    free_entries_array(entries_copy, g_vault.entry_count);
-  }
-
-  return result;
+  if (g_vault.container_format != VAULT_CONTAINER_LOG)
+    return VAULT_ERR_STATE_MISMATCH;
+  return log_commit_index(NULL, g_vault.salt, g_vault.wrapped_mk);
 }
 
 static int log_append_entry(const vault_entry_t *new_entry,
@@ -3357,8 +2609,11 @@ static int log_append_entry(const vault_entry_t *new_entry,
     result = VAULT_ERR_IO;
     goto cleanup;
   }
-  if (ftruncate(fd, (off_t)g_vault.committed_size) != 0 ||
-      lseek(fd, (off_t)g_vault.committed_size, SEEK_SET) < 0) {
+  if (g_vault.root_retirement_pending || !matches_session(fd)) {
+    result = VAULT_ERR_STATE_MISMATCH;
+    goto cleanup;
+  }
+  if (lseek(fd, (off_t)g_vault.committed_size, SEEK_SET) < 0) {
     result = VAULT_ERR_IO;
     goto cleanup;
   }
@@ -3426,6 +2681,9 @@ static int log_append_entry(const vault_entry_t *new_entry,
     output_offset += payload->data_len;
   }
 
+  result = pad_payload(fd, g_vault.committed_size, &output_offset);
+  if (result != VAULT_OK)
+    goto cleanup;
   uint64_t sequence = g_vault.commit_sequence + 1;
   vault_random_bytes(index_key, sizeof(index_key));
   result = log_wrap_index_key(g_vault.master_key, g_vault.vault_id, sequence,
@@ -3439,7 +2697,8 @@ static int log_append_entry(const vault_entry_t *new_entry,
     goto cleanup;
   uint64_t index_offset = output_offset;
   result = write_all(fd, index_record, index_record_len);
-  if (result != VAULT_OK || fsync(fd) != 0) {
+  if (result != VAULT_OK || fsync(fd) != 0 ||
+      verify_bytes(fd, index_offset, index_record, index_record_len) != VAULT_OK) {
     result = VAULT_ERR_IO;
     goto cleanup;
   }
@@ -3454,19 +2713,9 @@ static int log_append_entry(const vault_entry_t *new_entry,
       g_vault.master_key);
   if (result != VAULT_OK)
     goto cleanup;
-  result = log_write_slot(fd, next_slot, &root);
-  if (result != VAULT_OK || fsync(fd) != 0) {
-    result = VAULT_ERR_IO;
+  result = publish_root(fd, next_slot, &root);
+  if (result != VAULT_OK && result != VAULT_ERR_RETIREMENT_PENDING)
     goto cleanup;
-  }
-
-  int mirror_result = log_write_slot(fd, g_vault.active_root_slot, &root);
-  if (mirror_result != VAULT_OK || fsync(fd) != 0) {
-    LOGE("log_append_entry: failed to mirror committed root slot");
-    g_vault.root_retirement_pending = 1;
-  } else {
-    g_vault.root_retirement_pending = 0;
-  }
 
   free_entries_array(g_vault.entries, g_vault.entry_count);
   g_vault.entries = entries;
@@ -3524,382 +2773,9 @@ static int vault_append_entry_internal(const vault_entry_t *new_entry,
     return VAULT_ERR_INVALID_PARAM;
   }
 
-  if (g_vault.container_format == VAULT_CONTAINER_LOG)
-    return log_append_entry(new_entry, payload, chunk_dir);
-
-  int result = VAULT_OK;
-  int fd_in = -1;
-  int fd_out = -1;
-  char *temp_path = NULL;
-  uint8_t *index_pt = NULL;
-  uint8_t *index_ct = NULL;
-  size_t pt_len = 0;
-  size_t ct_len = 0;
-  uint8_t index_nonce[VAULT_NONCE_LEN];
-  vault_entry_t *new_entries = NULL;
-
-  LOGI("vault_append_entry: starting, current entries=%u", g_vault.entry_count);
-
-  // Open original file
-  fd_in = open(g_vault.path, O_RDONLY);
-  if (fd_in < 0) {
-    LOGE("vault_append_entry: failed to open vault");
-    return VAULT_ERR_IO;
-  }
-
-  struct stat st;
-  if (fstat(fd_in, &st) != 0) {
-    close(fd_in);
-    return VAULT_ERR_IO;
-  }
-  uint64_t file_size = (uint64_t)st.st_size;
-  uint64_t content_size =
-      (file_size > VAULT_HASH_LEN) ? file_size - VAULT_HASH_LEN : file_size;
-
-  // Read header to get header size
-  vault_header_t header;
-  if (read(fd_in, &header, sizeof(header)) != sizeof(header)) {
-    close(fd_in);
-    return VAULT_ERR_IO;
-  }
-  size_t header_size = header_total_size(&header);
-
-  // Read old index section size
-  lseek(fd_in, header_size, SEEK_SET);
-  uint8_t old_idx_nonce[VAULT_NONCE_LEN];
-  uint64_t old_idx_ct_len;
-  if (read(fd_in, old_idx_nonce, VAULT_NONCE_LEN) != VAULT_NONCE_LEN ||
-      read(fd_in, &old_idx_ct_len, sizeof(old_idx_ct_len)) !=
-          sizeof(old_idx_ct_len)) {
-    close(fd_in);
-    return VAULT_ERR_IO;
-  }
-
-  size_t old_index_section_size =
-      VAULT_NONCE_LEN + sizeof(uint64_t) + old_idx_ct_len;
-  uint64_t old_data_start = header_size + old_index_section_size;
-  uint64_t old_data_size =
-      (content_size > old_data_start) ? content_size - old_data_start : 0;
-
-  // Calculate where new data will be appended (after current data)
-  uint64_t new_data_offset = old_data_start + old_data_size;
-
-  // Allocate new entries array (existing + 1 new)
-  uint32_t new_count = g_vault.entry_count + 1;
-  result = clone_entries(g_vault.entries, g_vault.entry_count, &new_entries);
-  if (result != VAULT_OK)
-    goto cleanup;
-  vault_entry_t *resized =
-      realloc(new_entries, new_count * sizeof(vault_entry_t));
-  if (!resized) {
-    free_entries_array(new_entries, g_vault.entry_count);
-    new_entries = NULL;
-    result = VAULT_ERR_MEMORY;
-    goto cleanup;
-  }
-  new_entries = resized;
-  memset(&new_entries[g_vault.entry_count], 0, sizeof(vault_entry_t));
-
-  // Deep copy new entry
-  {
-    vault_entry_t *dst = &new_entries[g_vault.entry_count];
-    memcpy(dst->file_id, new_entry->file_id, VAULT_ID_LEN);
-    dst->type = new_entry->type;
-    dst->created_at = new_entry->created_at;
-    dst->name = new_entry->name ? strdup(new_entry->name) : NULL;
-    dst->mime = new_entry->mime ? strdup(new_entry->mime) : NULL;
-    dst->size = new_entry->size;
-    dst->wrapped_dek_len = new_entry->wrapped_dek_len;
-    if (new_entry->wrapped_dek && new_entry->wrapped_dek_len > 0) {
-      dst->wrapped_dek = malloc(new_entry->wrapped_dek_len);
-      if (!dst->wrapped_dek) {
-        result = VAULT_ERR_MEMORY;
-        goto cleanup;
-      }
-      memcpy(dst->wrapped_dek, new_entry->wrapped_dek,
-             new_entry->wrapped_dek_len);
-    }
-    if (!dst->name || !dst->mime) {
-      result = VAULT_ERR_MEMORY;
-      goto cleanup;
-    }
-    dst->chunk_count = new_entry->chunk_count;
-
-    // Set offsets for new entry's data
-    if (new_entry->chunk_count > 0) {
-      dst->chunks = malloc(new_entry->chunk_count * sizeof(dst->chunks[0]));
-      if (!dst->chunks) {
-        result = VAULT_ERR_MEMORY;
-        goto cleanup;
-      }
-      for (uint32_t c = 0; c < new_entry->chunk_count; c++) {
-        dst->chunks[c].offset = new_data_offset;
-        dst->chunks[c].length =
-            payload ? payload->chunk_lens[c] : new_entry->chunks[c].length;
-        memcpy(dst->chunks[c].nonce, new_entry->chunks[c].nonce,
-               VAULT_NONCE_LEN);
-        new_data_offset += dst->chunks[c].length;
-      }
-    } else {
-      dst->data_offset = new_data_offset;
-      dst->data_length = payload->data_len;
-      new_data_offset += payload->data_len;
-    }
-  }
-
-  // Serialize new index
-  result = serialize_index(new_entries, new_count, &index_pt, &pt_len);
-  if (result != VAULT_OK) {
-    goto cleanup;
-  }
-
-  ct_len = pt_len + VAULT_TAG_LEN;
-  size_t new_index_section_size = VAULT_NONCE_LEN + sizeof(uint64_t) + ct_len;
-
-  // Calculate offset delta
-  int64_t offset_delta =
-      (int64_t)new_index_section_size - (int64_t)old_index_section_size;
-
-  // Adjust all entry offsets
-  for (uint32_t i = 0; i < new_count; i++) {
-    vault_entry_t *entry = &new_entries[i];
-    if (entry->chunk_count > 0) {
-      for (uint32_t c = 0; c < entry->chunk_count; c++) {
-        int64_t adjusted = (int64_t)entry->chunks[c].offset + offset_delta;
-        if (adjusted < 0) {
-          result = VAULT_ERR_CORRUPTED;
-          goto cleanup;
-        }
-        entry->chunks[c].offset = (uint64_t)adjusted;
-      }
-    } else {
-      int64_t adjusted = (int64_t)entry->data_offset + offset_delta;
-      if (adjusted < 0) {
-        result = VAULT_ERR_CORRUPTED;
-        goto cleanup;
-      }
-      entry->data_offset = (uint64_t)adjusted;
-    }
-  }
-
-  // Re-serialize with adjusted offsets
-  vault_zeroize(index_pt, pt_len);
-  free(index_pt);
-  index_pt = NULL;
-
-  result = serialize_index(new_entries, new_count, &index_pt, &pt_len);
-  if (result != VAULT_OK) {
-    goto cleanup;
-  }
-
-  ct_len = pt_len + VAULT_TAG_LEN;
-  index_ct = malloc(ct_len);
-  if (!index_ct) {
-    result = VAULT_ERR_MEMORY;
-    goto cleanup;
-  }
-
-  result = vault_aead_encrypt(g_vault.master_key, NULL, NULL, 0, index_pt,
-                              pt_len, index_ct, index_nonce);
-  vault_zeroize(index_pt, pt_len);
-  free(index_pt);
-  index_pt = NULL;
-
-  if (result != VAULT_OK) {
-    goto cleanup;
-  }
-
-  // Create temp file
-  // ponytail: atomic commit needs free space for current vault + new payload;
-  // switch to a journaled in-place append only if storage becomes the bottleneck.
-  size_t path_len = strlen(g_vault.path);
-  temp_path = malloc(path_len + 5);
-  if (!temp_path) {
-    result = VAULT_ERR_MEMORY;
-    goto cleanup;
-  }
-  snprintf(temp_path, path_len + 5, "%s.tmp", g_vault.path);
-
-  fd_out = open(temp_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-  if (fd_out < 0) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  // Write header
-  memset(&header, 0, sizeof(header));
-  memcpy(header.magic, VAULT_MAGIC, VAULT_MAGIC_LEN);
-  header.version = VAULT_VERSION;
-  memcpy(header.vault_id, g_vault.vault_id, VAULT_ID_LEN);
-  memcpy(header.kdf_salt, g_vault.salt, VAULT_SALT_LEN);
-  header.kdf_mem = g_vault.kdf_mem;
-  header.kdf_iter = g_vault.kdf_iter;
-  header.kdf_parallel = g_vault.kdf_parallel;
-  header.wrapped_mk_len = (uint32_t)g_vault.wrapped_mk_len;
-
-  if (write(fd_out, &header, sizeof(header)) != sizeof(header)) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-  if (write(fd_out, g_vault.wrapped_mk, g_vault.wrapped_mk_len) !=
-      (ssize_t)g_vault.wrapped_mk_len) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-  uint32_t crc = calculate_crc32((uint8_t *)&header, sizeof(header));
-  if (write(fd_out, &crc, sizeof(crc)) != sizeof(crc)) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-  // Write new index section
-  uint64_t ct_len_u64 = ct_len;
-  if (write(fd_out, index_nonce, VAULT_NONCE_LEN) != VAULT_NONCE_LEN) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-  if (write(fd_out, &ct_len_u64, sizeof(ct_len_u64)) != sizeof(ct_len_u64)) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-  if (write(fd_out, index_ct, ct_len) != (ssize_t)ct_len) {
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-
-  // Copy existing data blobs with 256KB buffer for speed
-  if (old_data_size > 0) {
-    lseek(fd_in, old_data_start, SEEK_SET);
-
-    uint8_t buffer[256 * 1024]; // 256KB for faster copy
-    uint64_t remaining = old_data_size;
-    while (remaining > 0) {
-      size_t to_read =
-          remaining > sizeof(buffer) ? sizeof(buffer) : (size_t)remaining;
-      ssize_t read_len = read(fd_in, buffer, to_read);
-      if (read_len <= 0) {
-        result = VAULT_ERR_IO;
-        goto cleanup;
-      }
-      if (write(fd_out, buffer, read_len) != read_len) {
-        result = VAULT_ERR_IO;
-        goto cleanup;
-      }
-      remaining -= read_len;
-    }
-  }
-
-  close(fd_in);
-  fd_in = -1;
-
-  // Write new payload
-  if (new_entry->chunk_count > 0) {
-    for (uint32_t c = 0; c < new_entry->chunk_count; c++) {
-      if (payload) {
-        if (write(fd_out, payload->chunks[c], payload->chunk_lens[c]) !=
-            (ssize_t)payload->chunk_lens[c]) {
-          result = VAULT_ERR_IO;
-          goto cleanup;
-        }
-        continue;
-      }
-
-      size_t chunk_path_len = strlen(chunk_dir) + 32;
-      char *chunk_path = malloc(chunk_path_len);
-      if (!chunk_path) {
-        result = VAULT_ERR_MEMORY;
-        goto cleanup;
-      }
-      snprintf(chunk_path, chunk_path_len, "%s/chunk_%08u.enc", chunk_dir, c);
-      int chunk_fd = open(chunk_path, O_RDONLY);
-      free(chunk_path);
-      if (chunk_fd < 0) {
-        result = VAULT_ERR_IO;
-        goto cleanup;
-      }
-
-      uint8_t nonce[VAULT_NONCE_LEN];
-      if (read(chunk_fd, nonce, sizeof(nonce)) != sizeof(nonce) ||
-          sodium_memcmp(nonce, new_entry->chunks[c].nonce, sizeof(nonce)) != 0) {
-        close(chunk_fd);
-        result = VAULT_ERR_CORRUPTED;
-        goto cleanup;
-      }
-
-      uint64_t remaining = new_entry->chunks[c].length;
-      uint8_t buffer[256 * 1024];
-      while (remaining > 0) {
-        size_t to_read =
-            remaining > sizeof(buffer) ? sizeof(buffer) : (size_t)remaining;
-        ssize_t read_len = read(chunk_fd, buffer, to_read);
-        if (read_len <= 0 || write(fd_out, buffer, read_len) != read_len) {
-          close(chunk_fd);
-          result = VAULT_ERR_IO;
-          goto cleanup;
-        }
-        remaining -= (uint64_t)read_len;
-      }
-      close(chunk_fd);
-    }
-  } else {
-    if (write(fd_out, payload->data, payload->data_len) !=
-        (ssize_t)payload->data_len) {
-      result = VAULT_ERR_IO;
-      goto cleanup;
-    }
-  }
-
-  result = append_integrity_hash(fd_out);
-  if (result != VAULT_OK) {
-    goto cleanup;
-  }
-
-  fsync(fd_out);
-  close(fd_out);
-  fd_out = -1;
-
-  // Atomic rename
-  if (rename(temp_path, g_vault.path) != 0) {
-    unlink(temp_path);
-    result = VAULT_ERR_IO;
-    goto cleanup;
-  }
-  fsync_parent_dir(g_vault.path);
-
-  // Update in-memory state: free old entries, use new ones
-  if (g_vault.entries) {
-    free_entries_array(g_vault.entries, g_vault.entry_count);
-  }
-  g_vault.entries = new_entries;
-  g_vault.entry_count = new_count;
-  new_entries = NULL; // Ownership transferred
-
-  LOGI("vault_append_entry: completed successfully, new count=%u",
-       g_vault.entry_count);
-  result = VAULT_OK;
-
-cleanup:
-  if (fd_in >= 0)
-    close(fd_in);
-  if (fd_out >= 0) {
-    close(fd_out);
-    if (temp_path)
-      unlink(temp_path);
-  }
-  if (new_entries) {
-    free_entries_array(new_entries, new_count);
-  }
-  if (index_pt) {
-    vault_zeroize(index_pt, pt_len);
-    free(index_pt);
-  }
-  if (index_ct) {
-    vault_zeroize(index_ct, ct_len);
-    free(index_ct);
-  }
-  if (temp_path)
-    free(temp_path);
-
-  return result;
+  if (g_vault.container_format != VAULT_CONTAINER_LOG)
+    return VAULT_ERR_STATE_MISMATCH;
+  return log_append_entry(new_entry, payload, chunk_dir);
 }
 
 int vault_append_entry(const vault_entry_t *new_entry,

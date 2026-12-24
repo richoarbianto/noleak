@@ -81,6 +81,7 @@ class VaultRegistry private constructor(private val context: Context) {
      * Load all vault metadata from registry
      * SECURITY: Reads encrypted registry, falls back to legacy plaintext if needed
      */
+    @Synchronized
     fun listVaults(): List<VaultMetadata> {
         // Try encrypted registry first
         if (registryFile.exists()) {
@@ -178,7 +179,16 @@ class VaultRegistry private constructor(private val context: Context) {
             val encrypted = RegistryCrypto.encrypt(json)
             
             if (encrypted != null) {
-                registryFile.writeText(encrypted)
+                val tmp = File.createTempFile("vault_registry_", ".tmp", context.filesDir)
+                try {
+                    tmp.outputStream().use {
+                        it.write(encrypted.toByteArray(Charsets.UTF_8))
+                        it.fd.sync()
+                    }
+                    if (!tmp.renameTo(registryFile)) return false
+                } finally {
+                    tmp.delete()
+                }
                 if (legacyRegistryFile.exists()) {
                     legacyRegistryFile.delete()
                 }
@@ -216,6 +226,7 @@ class VaultRegistry private constructor(private val context: Context) {
      * Create a new vault entry in registry
      * Returns vault ID and path
      */
+    @Synchronized
     fun createVaultEntry(): Pair<String, String>? {
         if (!canAddVault()) {
             SecureLog.e(TAG, "Maximum vaults reached")
@@ -259,6 +270,7 @@ class VaultRegistry private constructor(private val context: Context) {
     /**
      * Delete vault from registry and disk
      */
+    @Synchronized
     fun deleteVault(vaultId: String): Boolean {
         val vaults = listVaults().toMutableList()
         val vault = vaults.find { it.id == vaultId }
@@ -300,6 +312,7 @@ class VaultRegistry private constructor(private val context: Context) {
             }
         }
         
+        runCatching { VaultCheckpoint(context, vaultFile.absolutePath).delete() }
         // Remove from registry
         vaults.removeIf { it.id == vaultId || it.filename == vault.filename }
         if (!saveRegistry(vaults)) return false
@@ -311,27 +324,18 @@ class VaultRegistry private constructor(private val context: Context) {
     /**
      * Add imported vault to registry
      */
+    @Synchronized
     fun addImportedVault(vaultPath: String): VaultMetadata? {
-        if (!canAddVault()) return null
-        
-        val vaultFile = File(vaultPath)
-        if (!vaultFile.exists()) return null
-        
-        // Move/copy to vault directory if not already there
-        val targetFile = if (vaultFile.parent == vaultDir.absolutePath &&
-            vaultFile.extension.equals("dat", ignoreCase = true)) {
-            vaultFile
-        } else {
-            val filename = nextVaultFilename()
-            val target = File(vaultDir, filename)
-            if (vaultFile.parent == vaultDir.absolutePath) {
-                if (!vaultFile.renameTo(target)) return null
-            } else {
-                vaultFile.copyTo(target, overwrite = false)
-            }
-            target
-        }
-        
+        val existing = listVaults().toMutableList()
+        if (existing.size >= MAX_VAULTS) return null
+
+        // Only consume private staging files. A .dat path is never an import
+        // source or a replacement destination for another vault.
+        val staged = File(vaultPath)
+        if (!staged.isFile || staged.parentFile != vaultDir ||
+            !staged.name.startsWith(".import_") || !staged.name.endsWith(".tmp")) return null
+        val targetFile = File(vaultDir, nextVaultFilename())
+        if (targetFile.exists() || !staged.renameTo(targetFile)) return null
         val vaultId = UUID.randomUUID().toString()
         val metadata = VaultMetadata(
             id = vaultId,
@@ -340,18 +344,13 @@ class VaultRegistry private constructor(private val context: Context) {
             sizeBytes = targetFile.length()
         )
 
-        val existing = listVaults().toMutableList()
         existing.add(metadata)
-        val saved = saveRegistry(existing)
-
-        val finalMetadata = if (saved) {
-            metadata
-        } else {
-            SecureLog.e(TAG, "Registry unavailable, falling back to filename ID")
-            metadata.copy(id = targetFile.name)
+        if (!saveRegistry(existing)) {
+            // The selected document and all prior registry entries are intact.
+            if (!targetFile.renameTo(staged)) targetFile.delete()
+            return null
         }
-        SecureLog.i(TAG, "Added imported vault: ${finalMetadata.id}")
-        return finalMetadata
+        return metadata
     }
     
     /**

@@ -218,7 +218,9 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content:
-                Text(success ? 'Vault imported successfully' : 'Import failed'),
+                Text(success
+                    ? 'Backup added separately. Unlock with its original password to verify it.'
+                    : 'Import failed'),
             backgroundColor: success
                 ? CyberpunkTheme.neonGreen.withOpacity(0.9)
                 : CyberpunkTheme.error,
@@ -267,9 +269,9 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('Higher KDF profile detected'),
+        title: const Text('Backup reports a higher KDF cost'),
         content: Text(
-          'Imported vault: $memory MiB, opslimit $opslimit.\n'
+          'Unverified header reports $memory MiB and opslimit $opslimit.\n'
           'This device profile: $deviceMemory MiB, opslimit $deviceOpslimit.\n\n'
           '$impact NoLeak preserves the imported parameters because changing '
           'them would derive a different encryption key.',
@@ -464,7 +466,10 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
 
     try {
       await VaultChannel.openVaultById(vaultId: vault.id, password: password);
-      await VaultChannel.closeVault();
+      if (!mounted) {
+        await VaultChannel.closeVault();
+        return;
+      }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -485,10 +490,8 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
     });
 
     // Keep screen awake during export
-    await VaultChannel.enableWakelock();
-    SecureLogger.d('VaultDashboardScreen', '_exportVault: wakelock enabled');
-
     try {
+      await VaultChannel.enableWakelock();
       final success = await VaultChannel.exportVaultById(vaultId: vault.id);
 
       if (mounted) {
@@ -511,7 +514,7 @@ class _VaultDashboardScreenState extends State<VaultDashboardScreen> {
         );
       }
     } finally {
-      // Disable wakelock
+      await VaultChannel.closeVault();
       await VaultChannel.disableWakelock();
       SecureLogger.d('VaultDashboardScreen', '_exportVault: wakelock disabled');
 

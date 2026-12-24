@@ -278,7 +278,7 @@ class VaultStateManager extends ChangeNotifier {
     });
   }
 
-  /// Import encrypted vault container (replaces existing, locks state)
+  /// Import a separate encrypted vault and lock the current session.
   Future<bool> importVault() async {
     await _checkSecurity();
     final ok = await VaultChannel.importVault();

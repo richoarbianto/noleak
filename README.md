@@ -42,7 +42,7 @@ NoLeak has no cloud sync, remote account, server-side recovery, or passphrase re
 
 - Create and manage up to 25 independent vaults.
 - Assign a private title to each vault.
-- Change a vault passphrase after verifying the current one.
+- Changing the passphrase rotates the master key and rewraps the existing file keys. File contents stay in place. Backups made before the change still require their original passphrase.
 - Export an encrypted vault after verifying the passphrase and confirming a fresh biometric prompt. Restoring the portable backup still requires the passphrase.
 - Delete a vault with password verification, rate limiting, best-effort overwrite, and registry cleanup.
 - Show the encrypted container size for each vault on the dashboard.
@@ -126,7 +126,9 @@ Video and PDF use streaming/page-based paths. Image, Office, and audio flows tha
 
 Streaming import is memory-bounded. While an import is resumable, encrypted pending chunks use about `N` bytes; finalization appends about another `N` bytes of encrypted payload before those chunks are removed. Leave roughly `2N` of free storage for an import of size `N`.
 
-Append-only metadata commits can leave retired encrypted index records and deleted-file ciphertext in the container until storage compaction. This can increase the container file size, but retired per-commit index keys prevent those old records from restoring deleted files through the live vault.
+The active vault can grow as encrypted records accumulate. An encrypted backup includes only current entries. Export needs enough private space for a temporary encrypted copy plus space for the destination. It validates all active files, so it may take longer than a password change.
+
+Import adds a separate vault. Use the passphrase in effect when the backup was made. Import checks the file structure and reports the KDF settings claimed by its header. The first successful unlock verifies the root and index. Keep your original backup until you have checked the restored files.
 
 ## Security model
 
@@ -179,11 +181,19 @@ Passphrase
 | Registry metadata | Android Keystore-backed encryption |
 | Biometrics | AndroidX Biometric / Android Keystore |
 
-The current `VAULTL2` container stores its header, wrapped master key, encrypted index records, and encrypted payloads in one file. A commit appends new encrypted data and an encrypted index, flushes them, then switches the inactive authenticated root slot and flushes again. Every commit uses a fresh index key; after the root slots are mirrored, older index records and deleted-file keys are no longer recoverable from the live container. Opening a vault validates the root and index without scanning every payload byte. Each affected file or chunk is still authenticated before plaintext is returned. Metadata-only operations append an index record instead of copying the whole container, so rename, move, and delete time is not proportional to total vault payload size.
+### Storage and recovery
 
-Existing `VAULTv1` and `VAULTJ1` vaults remain supported. NoLeak validates the legacy container before a bounded-memory migration to `VAULTL2`; if migration cannot complete, the original file remains intact and opens through the legacy path so migration can be retried later. Early `VAULTL2` roots without wrapped per-commit index keys are also authenticated with their original layout and atomically migrated before use; a failed migration leaves the original container unchanged. SHA-256 remains in use for IDs, source fingerprints, and legacy `VAULTv1` consistency validation, while active `VAULTL2` data and metadata use authenticated encryption.
+Current `VAULTL2` vaults need no format migration. A normal unlock reads the file without changing it. NoLeak checks both root slots, limits unlock to one Argon2id derivation using the stored parameters (32–256 MiB, 3–12 iterations), and authenticates the selected root and index. A failed password never triggers a retry of an earlier generation. Each file or chunk is authenticated when read.
 
-Vault creation, legacy migration, and storage compaction may create a sibling `.tmp` file with mode `0600`. It contains only the encrypted container representation—never plaintext. Successful operations flush and atomically rename it; handled failures remove it; and the next create/open removes an encrypted stale `.tmp` left by an abrupt process or power loss. Vault-import staging files also contain an encrypted exported container, and stale staging files are removed at application startup. Normal `VAULTL2` rename, move, delete, and file-import commits do not create a temporary container.
+The app records a SHA-256 digest of the authenticated root for each local vault. Android Keystore protects the record with HMAC-SHA256. An update records the expected next digest before publishing the root. This lets NoLeak recognize an interrupted commit even when compaction changes the sequence. A recognized incomplete write can be recovered through a verified encrypted copy. Ambiguous state blocks changes and exports. If cleanup is pending, reopen with the current passphrase before continuing.
+
+The local check starts at creation or the first authenticated open after an update or import. It cannot detect a rollback that predates that baseline, or a coordinated restore of the vault and its matching local state. It does not revoke independent backups. Preserve a verified backup before clearing app data, reinstalling, or moving to another device.
+
+Password changes use a new salt, master key and index key. NoLeak rewraps each existing file key in memory and commits a new encrypted index. It does not read or rewrite the file payloads. The cost depends on the KDF and index size, including the number of file and chunk records.
+
+New writes pad payload groups and encrypted index records to 4 KiB buckets, subject to the index size limit. Existing records stay unchanged. The header still exposes KDF parameters, salt, vault ID, sequence and record offsets. Total size and changes in size can reveal approximate payload sizes. Names and file metadata remain encrypted.
+
+Original `VAULTv1`, `VAULTJ1` and early `VAULTL2` layouts without per-commit index keys use the existing upgrade path on authenticated open. NoLeak checks free space, authenticates each active entry, and verifies the encrypted copy before replacing the original atomically. A failure before replacement leaves the original in place. Keep enough space for the live data and its index. The app removes stale encrypted staging files on startup.
 
 ## Project layout
 
@@ -231,7 +241,9 @@ flutter analyze lib
 flutter test
 ```
 
-Run `cd android && ./gradlew :app:connectedDebugAndroidTest` with an Android test device or emulator attached to exercise the picker policy and native library loading.
+Run `android/app/src/test/native/run_storage_test.sh` on a host with a C compiler, pkg-config and libsodium development files. It checks password rotation, data preservation, interrupted commits, storage failures, recovery and rollback detection.
+
+Run `cd android && ./gradlew :app:connectedDebugAndroidTest` on an Android test device or emulator to exercise local picker policy, Keystore checkpoints, encrypted snapshots, restore and streaming imports.
 
 Debug builds compile, but runtime security checks intentionally reject debuggable packages. Use a correctly signed release build to exercise the complete vault flow on a supported physical device.
 

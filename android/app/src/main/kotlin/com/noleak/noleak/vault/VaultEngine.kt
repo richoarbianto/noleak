@@ -26,6 +26,8 @@ class VaultEngine private constructor(private val context: Context) {
         const val VAULT_ERR_NOT_OPEN = -9
         const val VAULT_ERR_PASSPHRASE_TOO_SHORT = -10
         const val VAULT_ERR_RETIREMENT_PENDING = -11
+        const val VAULT_ERR_STATE_MISMATCH = -12
+        const val VAULT_ERR_NO_SPACE = -13
         
         // File types
         const val FILE_TYPE_TXT = 1
@@ -85,6 +87,18 @@ class VaultEngine private constructor(private val context: Context) {
     private external fun nativeDeleteFile(fileId: ByteArray): Int
     private external fun nativeRenameFile(fileId: ByteArray, name: String): Int
     private external fun nativeCompact(): Int
+    private external fun nativeInterruptCopies(interrupt: Boolean)
+    private external fun nativeSnapshot(path: String): Int
+    private external fun nativeReady(): Boolean
+    private external fun nativePending(): Boolean
+
+    // JNI calls this synchronously inside the serialized native operation.
+    @Suppress("unused")
+    private fun checkpoint(path: String, digest: ByteArray, operation: Int): Int = try {
+        VaultCheckpoint(context, path).update(digest, operation)
+    } catch (_: Exception) {
+        VAULT_ERR_STATE_MISMATCH
+    }
     private external fun nativeGetEntryCount(): Int
     private external fun nativeListFiles(): Array<VaultFileEntry>?
     private external fun nativeChangePassword(oldPassphrase: ByteArray, newPassphrase: ByteArray): Int
@@ -311,10 +325,15 @@ class VaultEngine private constructor(private val context: Context) {
      */
     fun close() {
         sessionGeneration.incrementAndGet()
+        nativeInterruptCopies(true)
         synchronized(this) {
-            nativeStreamingCleanupOld(0)
-            nativeClose()
-            currentVaultPath = null
+            try {
+                nativeStreamingCleanupOld(0)
+            } finally {
+                nativeClose()
+                currentVaultPath = null
+                nativeInterruptCopies(false)
+            }
         }
     }
     
@@ -366,6 +385,7 @@ class VaultEngine private constructor(private val context: Context) {
             "deviceKdfMemoryMiB" to deviceMemoryMiB,
             "deviceKdfOpslimit" to values[4],
             "deviceKdfParallelism" to values[5],
+            "verified" to false,
             "retirementPending" to (values[6] != 0L),
             "kdfExceedsDevice" to
                 (importedMemoryMiB > deviceMemoryMiB || values[1] > values[4])
@@ -375,11 +395,8 @@ class VaultEngine private constructor(private val context: Context) {
     @Synchronized
     fun beginVaultExport(path: String): Result<LongArray> {
         val source = File(path)
-        val info = nativeInspectKdfInfo(path)
-        if (!source.isFile || info == null || info.size < 7 || info[6] != 0L) {
-            return Result.failure(
-                VaultException("Vault state is not safe to export", VAULT_ERR_CORRUPTED)
-            )
+        if (!source.isFile || currentVaultPath != path || !nativeReady()) {
+            return Result.failure(VaultException.fromCode(VAULT_ERR_STATE_MISMATCH))
         }
         return Result.success(
             longArrayOf(vaultMutationVersion, source.length(), source.lastModified(), sessionGeneration.get())
@@ -390,25 +407,34 @@ class VaultEngine private constructor(private val context: Context) {
     fun isVaultExportCurrent(path: String, token: LongArray): Boolean {
         if (token.size != 4 || token[3] != sessionGeneration.get()) return false
         val source = File(path)
-        val info = nativeInspectKdfInfo(path)
-        return source.isFile && info != null && info.size >= 7 && info[6] == 0L &&
+        return currentVaultPath == path && source.isFile && nativeReady() &&
             token[0] == vaultMutationVersion && token[1] == source.length() &&
             token[2] == source.lastModified()
     }
 
     @Synchronized
-    fun replaceVaultFile(source: File, destination: File): Boolean {
-        val replaced = source.renameTo(destination)
-        if (replaced) vaultMutationVersion++
-        return replaced
+    fun cleanSnapshot(path: String, token: LongArray, destination: File) {
+        if (!isVaultExportCurrent(path, token)) throw VaultException.fromCode(VAULT_ERR_STATE_MISMATCH)
+        val result = nativeSnapshot(destination.absolutePath)
+        if (result != VAULT_OK) throw VaultException.fromCode(result)
+        if (!isVaultExportCurrent(path, token)) throw VaultException.fromCode(VAULT_ERR_STATE_MISMATCH)
     }
-    
+
+    private fun unavailable(): VaultException = VaultException.fromCode(
+        if (nativePending()) VAULT_ERR_RETIREMENT_PENDING else VAULT_ERR_STATE_MISMATCH
+    )
+
     /**
      * Import a file into the vault
      */
     @Synchronized
     fun importFile(data: ByteArray, type: Int, name: String, mime: String? = null): Result<ByteArray> {
+        if (!nativeReady()) return Result.failure(unavailable())
         val fileId = nativeImportFile(data, type, name, mime)
+        if (nativePending()) {
+            markCommittedMutation(VAULT_ERR_RETIREMENT_PENDING)
+            return Result.failure(unavailable())
+        }
         return if (fileId != null) {
             vaultMutationVersion++
             Result.success(fileId)
@@ -448,6 +474,7 @@ class VaultEngine private constructor(private val context: Context) {
      */
     @Synchronized
     fun deleteFile(fileId: ByteArray): Result<Unit> {
+        if (!nativeReady()) return Result.failure(unavailable())
         val result = nativeDeleteFile(fileId)
         markCommittedMutation(result)
         return if (result == VAULT_OK) {
@@ -462,6 +489,7 @@ class VaultEngine private constructor(private val context: Context) {
      */
     @Synchronized
     fun renameFile(fileId: ByteArray, name: String): Result<Unit> {
+        if (!nativeReady()) return Result.failure(unavailable())
         val result = nativeRenameFile(fileId, name)
         markCommittedMutation(result)
         return if (result == VAULT_OK) {
@@ -547,7 +575,7 @@ class VaultEngine private constructor(private val context: Context) {
 
     /**
      * Change vault password
-     * Verifies old password, re-encrypts master key with new password, updates vault file
+     * Verify the old password and rewrap the existing file keys with a fresh master key.
      * SECURITY: Password bytes are zeroized after use
      */
     @Synchronized
@@ -557,6 +585,10 @@ class VaultEngine private constructor(private val context: Context) {
             return Result.failure(VaultException.fromCode(VAULT_ERR_NOT_OPEN))
         }
         
+        if (!nativeReady()) return Result.failure(unavailable())
+        if (nativeStreamingListPending()?.isNotEmpty() == true) {
+            return Result.failure(VaultException("Finish or cancel the import before changing password", VAULT_ERR_IO))
+        }
         val currentBytes = currentPassword.copyOf()
         val newBytes = newPassword.copyOf()
         
@@ -637,6 +669,7 @@ class VaultEngine private constructor(private val context: Context) {
         type: Int,
         fileSize: Long
     ): Result<StreamingStartResult> {
+        if (!nativeReady()) return Result.failure(unavailable())
         val result = nativeStreamingStart(sourceUri, sourceHash, name, mime, type, fileSize)
         return if (result != null) {
             Result.success(result)
@@ -651,6 +684,7 @@ class VaultEngine private constructor(private val context: Context) {
      */
     @Synchronized
     fun streamingWriteChunk(importId: ByteArray, plaintext: ByteArray, chunkIndex: Int): Result<Unit> {
+        if (!nativeReady()) return Result.failure(unavailable())
         val result = nativeStreamingWriteChunk(importId, plaintext, chunkIndex)
         return if (result == StreamingConstants.OK) {
             Result.success(Unit)
@@ -665,7 +699,12 @@ class VaultEngine private constructor(private val context: Context) {
      */
     @Synchronized
     fun streamingFinish(importId: ByteArray): Result<ByteArray> {
+        if (!nativeReady()) return Result.failure(unavailable())
         val fileId = nativeStreamingFinish(importId)
+        if (nativePending()) {
+            markCommittedMutation(VAULT_ERR_RETIREMENT_PENDING)
+            return Result.failure(unavailable())
+        }
         return if (fileId != null) {
             vaultMutationVersion++
             Result.success(fileId)
@@ -732,7 +771,9 @@ class VaultException(message: String, val errorCode: Int) : Exception(message) {
                 VaultEngine.VAULT_ERR_ALREADY_EXISTS -> "Already exists"
                 VaultEngine.VAULT_ERR_NOT_OPEN -> "Vault not open"
                 VaultEngine.VAULT_ERR_PASSPHRASE_TOO_SHORT -> "Passphrase too short"
-                VaultEngine.VAULT_ERR_RETIREMENT_PENDING -> "The previous vault root could not yet be retired"
+                VaultEngine.VAULT_ERR_RETIREMENT_PENDING -> "Saved. Close and reopen the vault to finish cleanup."
+                VaultEngine.VAULT_ERR_STATE_MISMATCH -> "Vault state could not be verified. Reopen it or import a trusted backup as a separate vault."
+                VaultEngine.VAULT_ERR_NO_SPACE -> "Not enough free space for a verified vault update."
                 else -> "Unknown error"
             }
             return VaultException(message, code)

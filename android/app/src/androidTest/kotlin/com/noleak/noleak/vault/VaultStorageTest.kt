@@ -1,0 +1,113 @@
+package com.noleak.noleak.vault
+
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.util.UUID
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+
+class VaultStorageTest {
+    private val context = InstrumentationRegistry.getInstrumentation().targetContext
+    private val engine = VaultEngine.getInstance(context)
+    private val dir = File(context.cacheDir, UUID.randomUUID().toString())
+    private val active = File(dir, "${UUID.randomUUID()}.dat")
+    private val backup = File(dir, "${UUID.randomUUID()}.dat")
+    private val first = "initial test password".toByteArray()
+    private val second = "replacement test password".toByteArray()
+
+    @Before fun create() {
+        assertTrue(dir.mkdir())
+        engine.initialize().getOrThrow()
+        engine.createAtPath(active.path, first).getOrThrow()
+    }
+
+    @After fun cleanup() {
+        engine.close()
+        for (file in listOf(active, backup)) VaultCheckpoint(context, file.path).delete()
+        dir.deleteRecursively()
+    }
+
+    @Test fun localCheckpointRejectsRollbackAndKeepsImportsIndependent() {
+        val baseline = active.readBytes()
+        assertFalse(engine.inspectVaultKdfInfo(active.path).getOrThrow()["verified"] as Boolean)
+        assertTrue(engine.beginVaultExport(active.path).isFailure)
+        assertTrue(engine.openAtPath(active.path, second).isFailure)
+        engine.openAtPath(active.path, first).getOrThrow()
+        assertArrayEquals(baseline, active.readBytes())
+        val content = "storage test".toByteArray()
+        val id = engine.importFile(content, 1, "note.txt", "text/plain").getOrThrow()
+        val removed = engine.importFile(ByteArray(65536), 1, "removed", "text/plain").getOrThrow()
+        engine.deleteFile(removed).getOrThrow()
+        val token = engine.beginVaultExport(active.path).getOrThrow()
+        val latest = active.readBytes()
+        assertTrue(engine.beginVaultExport(backup.path).isFailure)
+        engine.cleanSnapshot(active.path, token, backup)
+        assertTrue(backup.length() < active.length())
+        assertArrayEquals(latest, active.readBytes())
+        engine.close()
+        active.writeBytes(baseline)
+        val failure = engine.openAtPath(active.path, first).exceptionOrNull() as VaultException
+        assertEquals(VaultEngine.VAULT_ERR_STATE_MISMATCH, failure.errorCode)
+        assertArrayEquals(baseline, active.readBytes())
+        active.writeBytes(latest)
+        engine.openAtPath(active.path, first).getOrThrow()
+        assertFalse(engine.isVaultExportCurrent(active.path, token))
+        assertArrayEquals(content, engine.readFile(id).getOrThrow())
+        engine.close()
+        engine.openAtPath(backup.path, first).getOrThrow()
+        assertEquals(1, engine.getEntryCount())
+        assertArrayEquals(content, engine.readFile(id).getOrThrow())
+        assertArrayEquals(latest, active.readBytes())
+    }
+
+    @Test fun failedImportLeavesEveryActiveFileAlone() {
+        val registry = VaultRegistry.getInstance(context)
+        val before = registry.listVaults().map { it.id }
+        val original = active.readBytes()
+        assertNull(registry.addImportedVault(active.path))
+        assertNull(registry.addImportedVault(registry.createImportTempFile().path))
+        assertEquals(before, registry.listVaults().map { it.id })
+        assertArrayEquals(original, active.readBytes())
+        val staged = registry.createImportTempFile()
+        var id: String? = null
+        try {
+            active.copyTo(staged)
+            val added = checkNotNull(registry.addImportedVault(staged.absolutePath))
+            id = added.id
+            val restored = checkNotNull(registry.getVaultPath(added.id))
+            assertNotEquals(active.path, restored)
+            assertEquals(before.size + 1, registry.listVaults().size)
+            engine.openAtPath(restored, first).getOrThrow()
+            engine.close()
+            assertArrayEquals(original, active.readBytes())
+        } finally {
+            if (id != null) assertTrue(registry.deleteVault(id))
+            staged.delete()
+        }
+    }
+
+    @Test fun passwordChangeKeepsStreamedContentInPlace() {
+        engine.openAtPath(active.path, first).getOrThrow()
+        engine.streamingInit().getOrThrow()
+        val data = ByteArray(8192) { (it % 113).toByte() }
+        val start = engine.streamingStart("test", ByteArray(32), "stream", "application/octet-stream",
+            VaultEngine.FILE_TYPE_TXT, data.size.toLong()).getOrThrow()
+        engine.streamingWriteChunk(start.importId, data.copyOf(), 0).getOrThrow()
+        val id = engine.streamingFinish(start.importId).getOrThrow()
+        val before = active.readBytes()
+        engine.changePassword(first, second).getOrThrow()
+        val after = active.readBytes()
+        val header = 28 + 2 * 244
+        assertArrayEquals(before.copyOfRange(header, before.size), after.copyOfRange(header, before.size))
+        assertEquals(4096, after.size - before.size)
+        engine.close()
+        val failure = engine.openAtPath(active.path, first).exceptionOrNull() as VaultException
+        assertTrue(failure.isAuthError())
+        assertArrayEquals(after, active.readBytes())
+        engine.openAtPath(active.path, second).getOrThrow()
+        assertArrayEquals(data, engine.readChunk(id, 0).getOrThrow())
+        assertArrayEquals(after, active.readBytes())
+    }
+}

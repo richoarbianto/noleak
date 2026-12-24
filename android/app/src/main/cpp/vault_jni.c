@@ -90,10 +90,71 @@ static char* jstring_to_cstring(JNIEnv* env, jstring str) {
 // JNI Functions
 // ============================================================================
 
-JNIEXPORT jint JNICALL
-Java_com_noleak_noleak_vault_VaultEngine_nativeInit(JNIEnv* env, jclass clazz) {
+// The application singleton owns the engine. Commit hooks execute on its
+// calling thread, inside the same synchronized operation as the native write.
+static JavaVM *vault_vm;
+static jobject vault_engine;
+static jmethodID checkpoint_method;
+
+int vault_checkpoint(const char *path, const uint8_t digest[VAULT_HASH_LEN],
+                     int operation) {
+    JNIEnv *env = NULL;
+    if (!vault_engine || !checkpoint_method ||
+        (*vault_vm)->GetEnv(vault_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK)
+        return VAULT_ERR_STATE_MISMATCH;
+    jint result = VAULT_ERR_STATE_MISMATCH;
+    jstring file = (*env)->NewStringUTF(env, path);
+    jbyteArray hash = file ? uint8_to_jbytearray(env, digest, VAULT_HASH_LEN) : NULL;
+    if (file && hash && !(*env)->ExceptionCheck(env))
+        result = (*env)->CallIntMethod(env, vault_engine, checkpoint_method, file, hash, operation);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        result = VAULT_ERR_STATE_MISMATCH;
+    }
+    if (file) (*env)->DeleteLocalRef(env, file);
+    if (hash) (*env)->DeleteLocalRef(env, hash);
+    return result;
+}
+
+static void native_interrupt_copies(JNIEnv *env, jobject self, jboolean interrupt) {
     UNUSED(env);
-    UNUSED(clazz);
+    UNUSED(self);
+    vault_interrupt_copies(interrupt == JNI_TRUE);
+}
+
+static jint native_snapshot(JNIEnv *env, jobject self, jstring target) {
+    UNUSED(self);
+    char *path = jstring_to_cstring(env, target);
+    if (!path) return VAULT_ERR_INVALID_PARAM;
+    int result = vault_clean_snapshot(path);
+    free(path);
+    return result;
+}
+
+static jboolean native_ready(JNIEnv *env, jobject self) {
+    UNUSED(env);
+    UNUSED(self);
+    return vault_ready() ? JNI_TRUE : JNI_FALSE;
+}
+
+static jboolean native_pending(JNIEnv *env, jobject self) {
+    UNUSED(env);
+    UNUSED(self);
+    return g_vault.root_retirement_pending ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_noleak_noleak_vault_VaultEngine_nativeInit(JNIEnv* env, jobject self) {
+    if (!vault_engine) {
+        if ((*env)->GetJavaVM(env, &vault_vm) != JNI_OK)
+            return VAULT_ERR_IO;
+        jclass type = (*env)->GetObjectClass(env, self);
+        if (!type) return VAULT_ERR_IO;
+        checkpoint_method = (*env)->GetMethodID(env, type, "checkpoint", "(Ljava/lang/String;[BI)I");
+        if (!checkpoint_method) return VAULT_ERR_IO;
+        vault_engine = (*env)->NewGlobalRef(env, self);
+        if (!vault_engine) return VAULT_ERR_MEMORY;
+    }
     return vault_init();
 }
 
@@ -559,6 +620,10 @@ static JNINativeMethod gMethods[] = {
     {"nativeReadChunk", "([BI)[B", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeReadChunk},
     {"nativeDeleteFile", "([B)I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeDeleteFile},
     {"nativeRenameFile", "([BLjava/lang/String;)I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeRenameFile},
+    {"nativeInterruptCopies", "(Z)V", (void*)native_interrupt_copies},
+    {"nativeSnapshot", "(Ljava/lang/String;)I", (void*)native_snapshot},
+    {"nativeReady", "()Z", (void*)native_ready},
+    {"nativePending", "()Z", (void*)native_pending},
     {"nativeCompact", "()I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeCompact},
     {"nativeGetEntryCount", "()I", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeGetEntryCount},
     {"nativeListFiles", "()[Lcom/noleak/noleak/vault/VaultFileEntry;", (void*)Java_com_noleak_noleak_vault_VaultEngine_nativeListFiles},

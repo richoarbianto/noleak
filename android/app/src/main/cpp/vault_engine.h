@@ -117,6 +117,17 @@ static inline int vault_kdf_params_valid(uint32_t memory, uint32_t iterations,
 #define VAULT_ERR_NOT_OPEN -9
 #define VAULT_ERR_PASSPHRASE_TOO_SHORT -10
 #define VAULT_ERR_RETIREMENT_PENDING -11
+#define VAULT_ERR_STATE_MISMATCH -12
+#define VAULT_ERR_NO_SPACE -13
+
+// The host persists only a digest of the authenticated root, never vault keys.
+// CHECK returns 0 for a new path, 1 for the last commit, 2 for a staged commit.
+enum { CHECK_ROOT, STAGE_ROOT, SEAL_ROOT };
+int vault_checkpoint(const char *path, const uint8_t digest[VAULT_HASH_LEN],
+                     int operation);
+void vault_interrupt_copies(int interrupt);
+int vault_clean_snapshot(const char *destination);
+int vault_ready(void);
 
 // Minimum passphrase length
 #define VAULT_MIN_PASSPHRASE_LEN 12
@@ -184,6 +195,7 @@ typedef struct {
   uint64_t index_length;
   uint32_t active_root_slot;
   int root_retirement_pending;
+  uint8_t root_digest[VAULT_HASH_LEN];
 } vault_state_t;
 
 // Payload holder for writing container data
@@ -530,16 +542,6 @@ void vault_free(void *ptr);
  * @param entry Entry to free
  */
 void vault_free_entry(vault_entry_t *entry);
-
-/**
- * Rewrite the container file with provided entries and payloads.
- * @param entries Mutable entries array (offsets updated during write)
- * @param payloads Ciphertext payloads for each entry (nonce+ct for files,
- * per-chunk ct for video)
- * @param entry_count Number of entries
- */
-int vault_save_container(vault_entry_t *entries,
-                         const vault_payload_t *payloads, uint32_t entry_count);
 
 #ifdef __cplusplus
 }

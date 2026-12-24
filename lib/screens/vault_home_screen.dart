@@ -855,6 +855,13 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
     final newPassword = result['new'] ?? Uint8List(0);
     final confirmPassword = result['confirm'] ?? Uint8List(0);
 
+    if (!mounted) {
+      SecurePassphrase.zeroize(currentPassword);
+      SecurePassphrase.zeroize(newPassword);
+      SecurePassphrase.zeroize(confirmPassword);
+      return;
+    }
+
     if (currentPassword.isEmpty) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -877,6 +884,16 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
               backgroundColor: CyberpunkTheme.error),
         );
       }
+      SecurePassphrase.zeroize(currentPassword);
+      SecurePassphrase.zeroize(newPassword);
+      SecurePassphrase.zeroize(confirmPassword);
+      return;
+    }
+
+    if (listEquals(currentPassword, newPassword)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Choose a different password.')),
+      );
       SecurePassphrase.zeroize(currentPassword);
       SecurePassphrase.zeroize(newPassword);
       SecurePassphrase.zeroize(confirmPassword);
@@ -914,8 +931,8 @@ class _VaultHomeScreenState extends State<VaultHomeScreen> {
       }
     } on PlatformException catch (e) {
       final message = e.code == 'PASSWORD_CHANGED_CLEANUP_PENDING'
-          ? 'Password changed, but vault cleanup is pending. Close and reopen the vault before exporting.'
-          : 'Failed to change password: $e';
+          ? 'Password changed. Reopen with the new password to finish verification.'
+          : e.message ?? 'Failed to change password';
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text(message),
@@ -2249,6 +2266,12 @@ class _ChangePasswordDialogState extends State<_ChangePasswordDialog> {
                     onPressed: () => Navigator.pop(context),
                   ),
                 ],
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Changing your password updates this vault’s master key. '
+                'Older backups keep their original password.',
+                style: TextStyle(color: CyberpunkTheme.textSecondary),
               ),
               const SizedBox(height: 24),
 
